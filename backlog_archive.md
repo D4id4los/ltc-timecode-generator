@@ -1,0 +1,4 @@
+# Backlog Archive — Resolved / Decided / Closed Items
+
+Append-only. Bullets move here verbatim from `backlog.md` (AGENTS.md backlog norm), each with a resolution note; oldest first.
+- [In progress — batch 2, WP3] CI clippy toolchain drift: CI installs `dtolnay/rust-toolchain@stable` while the dev machine pins 1.99 — a newer stable clippy flagged a lint locally-clean code passed, reding main after the v0.7.0 release. Either pin the CI lint toolchain (e.g. `@stable` → a pinned version bumped deliberately) or add a post-merge clippy-on-main re-run, so lint drift is caught before release tags (v0.7.0 release CI run 43746307684, fix-forward 170d310, 2026-11-15). Resolution: landed in `main` as commit 612e5f7 (2026-11-29) — every `dtolnay/rust-toolchain@stable` site in ci.yml, release.yml and mutants.yml pinned to 1.100 with a bump-policy comment; msrv-check stays at 1.92.
