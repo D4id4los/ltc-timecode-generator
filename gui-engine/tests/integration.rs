@@ -2104,10 +2104,23 @@ fn test_stream_dead_hard_reset_does_not_bump_counter() {
 
 // ── Real-audio two-stream behaviour (WP1 step 11, loud-skip gated) ────────
 
+/// Serializes the real-audio tests: two concurrent cpal opens of the same
+/// device can transiently fail (audio-init retry budget exhausted) or wedge
+/// ALSA device enumeration, so the real-device tests must never contend.
+/// Fake-seam tests are unaffected and run in parallel as usual.
+static AUDIO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquire the real-audio lock; poisoned guards are adopted (a panicked
+/// prior test must not wedge every later real-audio test).
+fn audio_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    AUDIO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// SD1 byte-identical default: with no beep device selected, init and clap
 /// behave exactly as the single-stream engine did — typed snapshot checks.
 #[test]
 fn real_audio_default_beep_path_stays_shared_with_ltc() {
+    let _audio_guard = audio_test_lock();
     if !audio_available() {
         eprintln!(
             "--- SKIPPED: default beep path test needs a real audio output device (deviceless host)"
@@ -2161,6 +2174,7 @@ fn real_audio_default_beep_path_stays_shared_with_ltc() {
 /// never drop playback (SD3 end-to-end on real streams).
 #[test]
 fn real_audio_dedicated_beep_switch_keeps_ltc_playing() {
+    let _audio_guard = audio_test_lock();
     if !audio_available() {
         eprintln!(
             "--- SKIPPED: two-device beep test needs a real audio output device (deviceless host)"
@@ -2217,6 +2231,19 @@ fn real_audio_dedicated_beep_switch_keeps_ltc_playing() {
             snap.beep_stream
         );
     }
+
+    // Cleanup: switch the beep back to shared so the successful switch's
+    // persisted selection does not leak into other tests through the shared
+    // test config home (the engine seeds beep_selected_device from it).
+    eng.tx.send(GuiCommand::SetBeepDevice(None)).unwrap();
+    eng.tx.send(GuiCommand::StopLtc).unwrap();
+    eng.tx.send(GuiCommand::SetFpsIndex(4)).unwrap();
+    wait_for_snapshot(&eng.state, "the beep cleanup to land", |s| {
+        s.applied_command_seq >= 11
+            && s.fps_index == 4
+            && s.beep_selected_device.is_none()
+            && !s.is_playing
+    });
 
     eng.shutdown();
 }
@@ -2280,7 +2307,9 @@ type BeepCallLog = Arc<std::sync::Mutex<Vec<String>>>;
 struct CountingInits {
     ltc_calls: LtcCallLog,
     beep_calls: BeepCallLog,
-    fail_beep_ids: Vec<String>,
+    /// `(id, k)`: calls for `id` fail from its k-th occurrence on (1-based).
+    /// `k == 1` = the id always fails.
+    fail_beep_from: Vec<(String, usize)>,
 }
 
 impl CountingInits {
@@ -2288,8 +2317,14 @@ impl CountingInits {
         Self {
             ltc_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             beep_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
-            fail_beep_ids,
+            fail_beep_from: fail_beep_ids.into_iter().map(|id| (id, 1)).collect(),
         }
+    }
+
+    /// Fail `id` from its `k`-th call on.
+    fn with_fail_from(mut self, id: &str, k: usize) -> Self {
+        self.fail_beep_from.push((id.to_string(), k));
+        self
     }
 
     fn ltc_call_count(&self) -> usize {
@@ -2307,7 +2342,7 @@ impl CountingInits {
     fn seams(&self) -> EngineSeams {
         let ltc_calls = Arc::clone(&self.ltc_calls);
         let beep_calls = Arc::clone(&self.beep_calls);
-        let fail = self.fail_beep_ids.clone();
+        let fail_from = self.fail_beep_from.clone();
         EngineSeams {
             ffmpeg_caps: Box::new(fake_probe),
             init_output: Box::new(move |_core, id, beep, _rate, _buf| {
@@ -2318,9 +2353,15 @@ impl CountingInits {
                 Ok(48000)
             }),
             init_beep_output: Box::new(move |_core, id, _rate, _buf| {
-                beep_calls.lock().unwrap().push(id.to_string());
-                if fail.iter().any(|f| f == id) {
-                    Err(format!("fake beep open failure for {id}"))
+                let occurrences = {
+                    let mut calls = beep_calls.lock().unwrap();
+                    calls.push(id.to_string());
+                    calls.iter().filter(|c| *c == id).count()
+                };
+                if fail_from.iter().any(|(f, k)| f == id && occurrences >= *k) {
+                    Err(format!(
+                        "fake beep open failure for {id} (call #{occurrences})"
+                    ))
                 } else {
                     Ok(48000)
                 }
@@ -2412,7 +2453,7 @@ fn beep_device_switch_in_both_directions_never_reinitialises_ltc() {
 }
 
 #[test]
-fn set_beep_device_to_rejected_device_publishes_failed_and_survives() {
+fn set_beep_device_to_rejected_device_reverts_to_shared_and_survives() {
     let inits = CountingInits::new(vec!["bad-beep".to_string()]);
     let eng = spawn_engine_with_inits(&inits);
 
@@ -2424,11 +2465,15 @@ fn set_beep_device_to_rejected_device_publishes_failed_and_survives() {
     eng.tx
         .send(GuiCommand::SetBeepDevice(Some("bad-beep".to_string())))
         .unwrap();
-    let snap = wait_for_snapshot(&eng.state, "the failed beep status to publish", |s| {
-        matches!(
-            s.beep_stream,
-            gui_engine::state::BeepStreamStatus::Failed(_)
-        )
+    // Ack marker: the trailing SetFpsIndex is processed in a strictly later
+    // tick, so satisfying this predicate proves SetBeepDevice already ran
+    // (the initial snapshot also matches "None + SharedWithLtc").
+    eng.tx.send(GuiCommand::SetFpsIndex(2)).unwrap();
+    let snap = wait_for_snapshot(&eng.state, "the reverted shared route to publish", |s| {
+        s.applied_command_seq >= 3
+            && s.fps_index == 2
+            && s.beep_selected_device.is_none()
+            && s.beep_stream == gui_engine::state::BeepStreamStatus::SharedWithLtc
     });
     assert!(
         snap.audio_initialized,
@@ -2446,14 +2491,122 @@ fn set_beep_device_to_rejected_device_publishes_failed_and_survives() {
             .any(|(_, beep)| beep.as_deref() == Some("bad-beep") || beep.is_some()),
         "no LTC init call ever carried a beep target (no silent fallback, SD4)"
     );
+    // Exactly one failure notification reached the GUI channel.
+    let mut beep_failures = 0;
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while Instant::now() < deadline {
+        match eng.event_rx.recv_timeout(POLL_INTERVAL) {
+            Ok(AudioEvent::StreamError {
+                kind: gui_engine::AudioStreamKind::Beep,
+                ..
+            }) => beep_failures += 1,
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(e) => panic!("event channel closed: {e}"),
+        }
+    }
+    assert_eq!(
+        beep_failures, 1,
+        "exactly one GUI notification for the failed switch (SD4)"
+    );
 
     eng.shutdown();
 }
 
-// ── Two-stage ffmpeg caps probe (Phase 3) ────────────────────────────────
+#[test]
+fn set_beep_device_double_failure_publishes_failed_and_survives() {
+    // New device rejected AND the reverted-to dedicated device cannot be
+    // re-opened: no working beep route remains, so Failed is the real state.
+    // bad-beep always fails; beep1 fails from its SECOND call (the revert)
+    // so the first dedicated switch succeeds.
+    let inits = CountingInits::new(vec!["bad-beep".to_string()]).with_fail_from("beep1", 2);
+    let eng = spawn_engine_with_inits(&inits);
 
-/// Caps fixture listing one VAAPI encoder next to software fallbacks. The
-/// VAAPI device is "available" so the stage-2 validation actually probes it.
+    eng.tx.send(GuiCommand::InitAudio).unwrap();
+    wait_for_snapshot(&eng.state, "audio to be initialized", |s| {
+        s.audio_initialized
+    });
+
+    // First a successful dedicated switch, then the double failure.
+    eng.tx
+        .send(GuiCommand::SetBeepDevice(Some("beep1".to_string())))
+        .unwrap();
+    eng.tx.send(GuiCommand::SetFpsIndex(2)).unwrap();
+    wait_for_snapshot(&eng.state, "the dedicated beep route to come up", |s| {
+        s.applied_command_seq >= 3
+            && s.fps_index == 2
+            && s.beep_stream == gui_engine::state::BeepStreamStatus::Running
+    });
+
+    eng.tx
+        .send(GuiCommand::SetBeepDevice(Some("bad-beep".to_string())))
+        .unwrap();
+    eng.tx.send(GuiCommand::SetFpsIndex(3)).unwrap();
+    let snap = wait_for_snapshot(&eng.state, "the genuine Failed state to publish", |s| {
+        s.applied_command_seq >= 5
+            && s.fps_index == 3
+            && matches!(
+                s.beep_stream,
+                gui_engine::state::BeepStreamStatus::Failed(_)
+            )
+    });
+    assert!(
+        snap.audio_initialized,
+        "SD4: the LTC stream must survive even a double beep failure"
+    );
+    assert!(!snap.is_playing);
+    assert_eq!(
+        snap.beep_selected_device,
+        Some("beep1".to_string()),
+        "the selection still reverts to the user's previous choice"
+    );
+    assert_eq!(
+        inits.beep_calls(),
+        vec![
+            "beep1".to_string(),
+            "bad-beep".to_string(),
+            "beep1".to_string()
+        ],
+        "the revert attempts the previous id once — never the LTC device id"
+    );
+    assert!(
+        !inits
+            .beep_calls()
+            .iter()
+            .any(|id| id == "default" || id.is_empty()),
+        "no fallback target beyond the previous id (SD4)"
+    );
+    // Two notifications: the switch failure AND the failed revert — the user
+    // must be told the beep is now genuinely unavailable.
+    let mut beep_failures = 0;
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while Instant::now() < deadline {
+        match eng.event_rx.recv_timeout(POLL_INTERVAL) {
+            Ok(AudioEvent::StreamError {
+                kind: gui_engine::AudioStreamKind::Beep,
+                ..
+            }) => beep_failures += 1,
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(e) => panic!("event channel closed: {e}"),
+        }
+    }
+    assert_eq!(
+        beep_failures, 2,
+        "one notification per failure transition (switch + failed revert)"
+    );
+
+    // Cleanup: the first switch persisted Some("beep1") in the shared test
+    // config home; reset it so later tests seed a clean selection.
+    eng.tx.send(GuiCommand::SetBeepDevice(None)).unwrap();
+    eng.tx.send(GuiCommand::SetFpsIndex(4)).unwrap();
+    wait_for_snapshot(&eng.state, "the beep cleanup to land", |s| {
+        s.applied_command_seq >= 6 && s.fps_index == 4 && s.beep_selected_device.is_none()
+    });
+
+    eng.shutdown();
+}
+
 fn hw_caps_with_vaapi() -> FfmpegCapabilities {
     FfmpegCapabilities {
         has_ffmpeg: true,

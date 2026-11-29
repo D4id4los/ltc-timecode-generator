@@ -712,6 +712,22 @@ fn cmd_start_ltc(core: &AudioCore, els: &mut EngineLoopState, event_tx: &Sender<
     }
 }
 
+/// The clap status decision, extracted pure: the missing-beep branch is
+/// keyed **only** on whether the `play_beep` call itself succeeded. A
+/// working beep route therefore never reports "no beep" — even a stale
+/// `Failed` status cannot trigger it while `play_beep` succeeded. `None` =
+/// normal clap status; `Some(reason)` = clap without beep, reason typed off
+/// the published status.
+fn clap_missing_beep_reason(beep_ok: bool, beep_stream: &BeepStreamStatus) -> Option<String> {
+    if beep_ok {
+        return None;
+    }
+    Some(match beep_stream {
+        BeepStreamStatus::Failed(e) => e.clone(),
+        _ => "audio not initialized".to_string(),
+    })
+}
+
 fn cmd_clap(core: &AudioCore, els: &mut EngineLoopState) {
     let state = &mut els.current;
     // Beep synthesis runs at the beep output's own actual rate (F4). An
@@ -749,18 +765,15 @@ fn cmd_clap(core: &AudioCore, els: &mut EngineLoopState) {
     if state.clapper.auto_increment_take {
         state.clapper.take = state.clapper.take.saturating_add(1);
     }
-    if beep_ok {
-        state.status.set_audio("Clap!");
-    } else {
+    match clap_missing_beep_reason(beep_ok, &state.beep_stream) {
+        None => state.status.set_audio("Clap!"),
         // SD4: the status line says the beep is unavailable, typed off
         // state.beep_stream — no string matching.
-        let reason = match &state.beep_stream {
-            BeepStreamStatus::Failed(e) => e.clone(),
-            _ => "audio not initialized".to_string(),
-        };
-        state
-            .status
-            .set_audio(format!("Clap! (no beep: {})", reason));
+        Some(reason) => {
+            state
+                .status
+                .set_audio(format!("Clap! (no beep: {})", reason));
+        }
     }
 }
 
@@ -829,17 +842,24 @@ fn cmd_set_ltc_device(
     }
 }
 
-/// Select the beep output device (`None` = same as LTC, SD1). Full
-/// init/switch/revert behaviour lands with the cmd handler work below
-/// (WP1 step 6); this stores the engine-owned selection.
 /// Select the beep output device (`None` = same as LTC, SD1). A
 /// dedicated-direction change opens/replaces only the beep unit; a
 /// shared-direction change (`None`, empty, or the LTC device id) closes the
 /// dedicated unit and routes the beep back into the LTC stream's shared
 /// ring. In both directions `is_playing` is never cleared and the LTC
-/// stream is never re-initialised (SD3/F2). On a failed open: publish
-/// `Failed`, notify the GUI once, revert to the previous selection — no
-/// fallback to the LTC device or any other device (SD4).
+/// stream is never re-initialised (SD3/F2).
+///
+/// On a failed open (SD4, "revert and show the real state"): the routing
+/// and selection revert to the previous setting and the published status
+/// then reflects the ACTUAL route — `SharedWithLtc`/`Running` when the
+/// revert re-established a working beep route, `Failed` only when the
+/// revert itself cannot re-open the previous dedicated device (no working
+/// route left). Never any fallback to the LTC device or any other device.
+///
+/// Notification policy: exactly one `StreamError { kind: Beep }` per
+/// failure transition — the switch failure always notifies; a failed
+/// revert notifies again (the user must be told the beep is now genuinely
+/// unavailable; the persistent Settings note keeps that visible).
 fn cmd_set_beep_device(
     core: &AudioCore,
     els: &mut EngineLoopState,
@@ -880,21 +900,14 @@ fn cmd_set_beep_device(
             els.current.status.set_audio(format!("Beep output: {}", id));
         }
         Err(e) => {
-            // SD4: publish the failure, notify the GUI once, revert — never
-            // open the beep on the LTC device or any other device.
+            // SD4, "revert and show the real state": the failure itself is
+            // reported by exactly one notification; the published status is
+            // then whatever route the revert actually re-established.
             warn!("Beep device '{}' failed to open: {}", id, e);
-            els.current.beep_stream = BeepStreamStatus::Failed(e.clone());
             let _ = event_tx.send(AudioEvent::StreamError {
                 kind: AudioStreamKind::Beep,
-                message: format!(
-                    "Beep device '{}' failed to open — clap has no beep ({})",
-                    id, e
-                ),
+                message: format!("Beep device '{}' failed to open ({})", id, e),
             });
-            // Revert the selection and the routing, but keep Failed
-            // published: the last thing the user did (the switch) failed,
-            // and the persistent note under the beep picker must show it
-            // until they act again (SD4; step-10 regression test).
             els.current.beep_selected_device = els.previous_beep_device.take();
             let prev = els.current.beep_selected_device.clone();
             let prev_dedicated = match &prev {
@@ -903,16 +916,43 @@ fn cmd_set_beep_device(
             };
             if prev_dedicated {
                 let prev = prev.unwrap_or_default();
-                if (els.init_beep_output)(core, &prev, sample_rate, BUFFER_SIZE).is_ok() {
-                    els.last_beep_device_id = Some(prev);
+                match (els.init_beep_output)(core, &prev, sample_rate, BUFFER_SIZE) {
+                    Ok(_) => {
+                        // Working dedicated route restored: publish the real
+                        // state, never Failed.
+                        els.current.beep_stream = BeepStreamStatus::Running;
+                        els.last_beep_device_id = Some(prev.clone());
+                        els.current
+                            .status
+                            .set_audio(format!("Beep output: {}", prev));
+                    }
+                    Err(revert_err) => {
+                        // No working route left — Failed is the real state,
+                        // and the failed revert notifies on its own.
+                        warn!(
+                            "Beep device '{}' also failed to re-open: {}",
+                            prev, revert_err
+                        );
+                        els.current.beep_stream = BeepStreamStatus::Failed(revert_err.clone());
+                        let _ = event_tx.send(AudioEvent::StreamError {
+                            kind: AudioStreamKind::Beep,
+                            message: format!(
+                                "Beep device '{}' also failed to open — clap has no beep ({})",
+                                prev, revert_err
+                            ),
+                        });
+                        els.current
+                            .status
+                            .set_audio("Beep unavailable — clap has no beep");
+                    }
                 }
             } else {
+                // Shared route restored (close is infallible): real state.
                 core.close_beep_stream();
                 els.last_beep_device_id = None;
+                els.current.beep_stream = BeepStreamStatus::SharedWithLtc;
+                els.current.status.set_audio("Beep output: same as LTC");
             }
-            els.current
-                .status
-                .set_audio("Beep device failed to open — clap has no beep");
         }
     }
 }
@@ -6989,7 +7029,7 @@ mod tests {
     }
 
     #[test]
-    fn set_beep_device_failure_reverts_and_publishes_failed_never_ltc_fallback() {
+    fn set_beep_device_failure_reverts_and_publishes_the_restored_dedicated_route() {
         let log = InitCallLog::new(vec!["beepX".to_string()]);
         let core = AudioCore::new();
         let mut els = els_for_beep_switch(&log);
@@ -7006,19 +7046,57 @@ mod tests {
         assert_eq!(
             els.current.beep_selected_device,
             Some("beep1".to_string()),
-            "a failed beep switch reverts to the previous selection"
+            "a failed beep switch reverts to the previous selection (picker snaps back)"
         );
-        // Failed stays published after a failed switch even though the
-        // reverted selection re-opened: the last user action failed and the
-        // persistent note must show it until they act again (SD4).
-        assert!(
-            matches!(els.current.beep_stream, BeepStreamStatus::Failed(_)),
-            "the failed switch must publish Failed (SD4)"
+        // The revert re-established a working dedicated route, so the
+        // published status is the REAL state (Running), not Failed — the
+        // failure itself is reported by the one notification event.
+        assert_eq!(
+            els.current.beep_stream,
+            BeepStreamStatus::Running,
+            "a working restored route must publish Running, never Failed"
         );
         assert_eq!(
             log.beep_calls(),
             vec!["beepX".to_string(), "beep1".to_string()],
             "exactly the failed id and the previous id are attempted — never the LTC device id"
+        );
+        assert!(
+            !log.beep_calls().iter().any(|id| id == "ltc"),
+            "SD4: the LTC device id is never attempted as a beep fallback"
+        );
+        assert!(log.ltc_calls().is_empty());
+        assert!(els.current.is_playing);
+    }
+
+    #[test]
+    fn set_beep_device_failure_reverting_to_shared_publishes_the_working_route() {
+        let log = InitCallLog::new(vec!["beepX".to_string()]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+        // Previous selection is None (shared): the revert closes the
+        // dedicated unit and the beep rides the LTC ring again — the real
+        // route works, so SharedWithLtc is published, never Failed.
+        els.current.beep_selected_device = None;
+        els.last_beep_device_id = None;
+
+        cmd_set_beep_device(
+            &core,
+            &mut els,
+            &event_tx_unused(),
+            Some("beepX".to_string()),
+        );
+
+        assert_eq!(els.current.beep_selected_device, None);
+        assert_eq!(
+            els.current.beep_stream,
+            BeepStreamStatus::SharedWithLtc,
+            "a failed switch with a shared previous setting must publish the working shared route"
+        );
+        assert_eq!(
+            log.beep_calls(),
+            vec!["beepX".to_string()],
+            "only the rejected id is attempted — the shared revert opens nothing"
         );
         assert!(
             !log.beep_calls().iter().any(|id| id == "ltc"),
@@ -7125,6 +7203,85 @@ mod tests {
             beep_failures, 1,
             "exactly one GUI notification per failure transition (SD4), got {events:?}"
         );
+    }
+
+    #[test]
+    fn set_beep_device_double_failure_emits_one_notification_per_failure_transition() {
+        // Both the new id and the reverted-to id fail: the switch failure
+        // and the failed revert each emit exactly one notification, and the
+        // published status ends Failed (genuinely no working beep route).
+        let log = InitCallLog::new(vec!["beepX".to_string(), "beep1".to_string()]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+        els.current.beep_selected_device = Some("beep1".to_string());
+        els.last_beep_device_id = Some("beep1".to_string());
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        cmd_set_beep_device(&core, &mut els, &tx, Some("beepX".to_string()));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let beep_failures = events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    AudioEvent::StreamError {
+                        kind: AudioStreamKind::Beep,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            beep_failures, 2,
+            "one notification per failure transition: the switch AND the failed revert, got {events:?}"
+        );
+        assert!(
+            matches!(els.current.beep_stream, BeepStreamStatus::Failed(_)),
+            "with no working route left, Failed is the real state"
+        );
+        assert_eq!(
+            els.current.beep_selected_device,
+            Some("beep1".to_string()),
+            "the selection still reverts to the user's previous choice"
+        );
+        assert!(
+            !log.beep_calls().iter().any(|id| id == "ltc"),
+            "SD4: the LTC device id is never attempted as a beep fallback"
+        );
+        assert!(log.ltc_calls().is_empty());
+    }
+
+    // ── cmd_clap status decision (review: revert-and-show-real-state) ─────
+
+    #[test]
+    fn clap_missing_beep_reason_is_none_while_the_route_works() {
+        // Structural guarantee: a working beep route can never take the
+        // missing-beep branch — the decision is keyed on the play_beep
+        // outcome, not on the published status.
+        assert_eq!(
+            clap_missing_beep_reason(true, &BeepStreamStatus::Running),
+            None
+        );
+        assert_eq!(
+            clap_missing_beep_reason(true, &BeepStreamStatus::SharedWithLtc),
+            None
+        );
+        assert_eq!(
+            clap_missing_beep_reason(true, &BeepStreamStatus::Failed("stale".into())),
+            None,
+            "even a stale Failed status cannot claim 'no beep' while play_beep succeeded"
+        );
+    }
+
+    #[test]
+    fn clap_missing_beep_reason_reports_only_a_real_failure() {
+        let reason = clap_missing_beep_reason(false, &BeepStreamStatus::Failed("gone".into()));
+        assert_eq!(reason.as_deref(), Some("gone"));
+        assert!(clap_missing_beep_reason(false, &BeepStreamStatus::SharedWithLtc).is_some());
     }
 
     #[test]
