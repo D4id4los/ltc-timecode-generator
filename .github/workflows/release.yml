@@ -118,8 +118,11 @@ jobs:
           echo "LIBCLANG_PATH=${RES%/lib/clang/*}/lib" >> "$GITHUB_ENV"
           echo "BINDGEN_EXTRA_CLANG_ARGS=-I$RES/include -isystem /usr/include/x86_64-linux-gnu -isystem /usr/include -I$GITHUB_WORKSPACE/libltc-prefix/include" >> "$GITHUB_ENV"
 
-      - name: Install Rust toolchain (stable, gnu target)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned deliberately with the dev toolchain (policy: CI must never lint/build
+      # with a compiler newer than the one the code was written against; bump this pin
+      # together with the dev machine's stable toolchain).
+      - name: Install Rust toolchain (pinned 1.100, gnu target)
+        uses: dtolnay/rust-toolchain@1.100
         with:
           targets: x86_64-unknown-linux-gnu
 
@@ -209,8 +212,11 @@ jobs:
           $inc = "${{ github.workspace }}/libltc-prefix/include" -replace '\\','/'
           "BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu=-I$inc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Install Rust toolchain (stable, windows-gnu target)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned deliberately with the dev toolchain (policy: CI must never lint/build
+      # with a compiler newer than the one the code was written against; bump this pin
+      # together with the dev machine's stable toolchain).
+      - name: Install Rust toolchain (pinned 1.100, windows-gnu target)
+        uses: dtolnay/rust-toolchain@1.100
         with:
           targets: x86_64-pc-windows-gnu
 

@@ -28,8 +28,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libpulse-dev libfontconfig1-dev libltc-dev libclang-dev
 
-      - name: Install Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned deliberately with the dev toolchain (policy: CI must never lint/build
+      # with a compiler newer than the one the code was written against; bump this pin
+      # together with the dev machine's stable toolchain).
+      - name: Install Rust toolchain (pinned 1.100)
+        uses: dtolnay/rust-toolchain@1.100
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2

@@ -46,8 +46,11 @@ jobs:
           bash scripts/test-lint.sh --self-test
           bash scripts/test-lint.sh
 
-      - name: Install Rust toolchain (stable, clippy, llvm-tools)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned deliberately with the dev toolchain (policy: CI must never lint/build
+      # with a compiler newer than the one the code was written against; bump this pin
+      # together with the dev machine's stable toolchain).
+      - name: Install Rust toolchain (pinned 1.100, clippy, llvm-tools)
+        uses: dtolnay/rust-toolchain@1.100
         with:
           components: clippy, llvm-tools-preview, rustfmt
 
@@ -187,8 +190,11 @@ jobs:
         with:
           packages: gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 libltc-dev libclang-dev
 
-      - name: Install Rust toolchain (stable, windows-gnu target)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned deliberately with the dev toolchain (policy: CI must never lint/build
+      # with a compiler newer than the one the code was written against; bump this pin
+      # together with the dev machine's stable toolchain).
+      - name: Install Rust toolchain (pinned 1.100, windows-gnu target)
+        uses: dtolnay/rust-toolchain@1.100
         with:
           targets: x86_64-pc-windows-gnu
 
@@ -222,8 +228,11 @@ jobs:
           echo "BINDGEN_EXTRA_CLANG_ARGS=-I$(brew --prefix)/include" >> "$GITHUB_ENV"
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
 
-      - name: Install Rust toolchain (stable)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned deliberately with the dev toolchain (policy: CI must never lint/build
+      # with a compiler newer than the one the code was written against; bump this pin
+      # together with the dev machine's stable toolchain).
+      - name: Install Rust toolchain (pinned 1.100)
+        uses: dtolnay/rust-toolchain@1.100
 
       - name: Cache cargo build (macos target)
         uses: Swatinem/rust-cache@v2
@@ -266,8 +275,11 @@ jobs:
       - name: Install ffmpeg (converter integration tests)
         run: choco install ffmpeg -y
 
-      - name: Install Rust toolchain (stable, windows-gnu target)
-        uses: dtolnay/rust-toolchain@stable
+      # Pinned deliberately with the dev toolchain (policy: CI must never lint/build
+      # with a compiler newer than the one the code was written against; bump this pin
+      # together with the dev machine's stable toolchain).
+      - name: Install Rust toolchain (pinned 1.100, windows-gnu target)
+        uses: dtolnay/rust-toolchain@1.100
         with:
           targets: x86_64-pc-windows-gnu
 
