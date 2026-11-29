@@ -89,6 +89,11 @@ pub type AudioEventsFn = Box<dyn Fn(&AudioCore) -> Vec<AudioEvent> + Send>;
 pub type AudioInitFn =
     Box<dyn Fn(&AudioCore, &str, Option<&str>, u32, u32) -> Result<u32, String> + Send>;
 
+/// Dedicated beep-stream opener (WP1 step 6). The default calls
+/// `AudioCore::init_beep_stream`; tests inject fakes so a beep switch is
+/// provably isolated from the LTC stream (SD3).
+pub type BeepInitFn = Box<dyn Fn(&AudioCore, &str, u32, u32) -> Result<u32, String> + Send>;
+
 /// Stage-2 HW-encoder validation: takes the full (unvalidated) stage-1 caps
 /// and returns the reconciled caps after test-encoding every HW candidate.
 pub type HwValidateFn = Box<dyn FnOnce(FfmpegCapabilities) -> FfmpegCapabilities + Send>;
@@ -116,6 +121,9 @@ pub struct EngineSeams {
     /// Audio output initializer used by `ensure_audio_init` /
     /// `try_init_device`. The default is the real `AudioCore::init_output`.
     pub init_output: AudioInitFn,
+    /// Dedicated beep-stream opener used by `cmd_set_beep_device` and the
+    /// beep recovery arm. The default is the real `AudioCore::init_beep_stream`.
+    pub init_beep_output: BeepInitFn,
 }
 
 impl Default for EngineSeams {
@@ -131,6 +139,9 @@ impl Default for EngineSeams {
             audio_events: Box::new(|core| core.drain_events()),
             init_output: Box::new(|core, device_id, beep_device, sample_rate, buffer_size| {
                 core.init_outputs(device_id, beep_device, sample_rate, buffer_size)
+            }),
+            init_beep_output: Box::new(|core, device_id, sample_rate, buffer_size| {
+                core.init_beep_stream(device_id, sample_rate, buffer_size)
             }),
             hw_validate: Box::new(hw_cache::default_hw_validate),
         }
@@ -194,6 +205,9 @@ struct EngineLoopState {
     /// Audio-output initializer (default = real `AudioCore::init_output`;
     /// tests inject failure for deterministic recovery-ladder behavior).
     audio_init: AudioInitFn,
+    /// Dedicated beep-stream opener (default = real `AudioCore::init_beep_stream`;
+    /// tests inject fakes to prove beep switches never touch the LTC stream).
+    init_beep_output: BeepInitFn,
     /// Stage-2 HW-encoder validation seam, taken once when the stage-1 caps
     /// finish triggers the `HwValidate` job spawn.
     hw_validate: Option<HwValidateFn>,
@@ -239,6 +253,9 @@ impl EngineLoopState {
             }),
             audio_init: Box::new(|core, device_id, beep_device, sample_rate, buffer_size| {
                 core.init_outputs(device_id, beep_device, sample_rate, buffer_size)
+            }),
+            init_beep_output: Box::new(|core, device_id, sample_rate, buffer_size| {
+                core.init_beep_stream(device_id, sample_rate, buffer_size)
             }),
             hw_validate: None,
             encoder_touched: false,
@@ -301,6 +318,7 @@ fn engine_main_loop(
     els.scan_cards = seams.scan_cards;
     els.offload_copy = seams.offload_copy;
     els.audio_init = seams.init_output;
+    els.init_beep_output = seams.init_beep_output;
     els.hw_validate = Some(seams.hw_validate);
     let audio_events = seams.audio_events;
 
@@ -489,8 +507,8 @@ fn process_command(
             els.current.sample_rate = rate;
         }
 
-        GuiCommand::SetDevice(device_id) => cmd_set_device(core, els, event_tx, device_id),
-        GuiCommand::SetBeepDevice(dev) => cmd_set_beep_device(core, els, dev),
+        GuiCommand::SetDevice(device_id) => cmd_set_ltc_device(core, els, event_tx, device_id),
+        GuiCommand::SetBeepDevice(dev) => cmd_set_beep_device(core, els, event_tx, dev),
 
         GuiCommand::RefreshDevices => cmd_refresh_devices(els),
 
@@ -732,7 +750,7 @@ fn cmd_clap(core: &AudioCore, els: &mut EngineLoopState) {
     state.status.set_audio("Clap!");
 }
 
-fn cmd_set_device(
+fn cmd_set_ltc_device(
     core: &AudioCore,
     els: &mut EngineLoopState,
     event_tx: &Sender<AudioEvent>,
@@ -767,8 +785,87 @@ fn cmd_set_device(
 /// Select the beep output device (`None` = same as LTC, SD1). Full
 /// init/switch/revert behaviour lands with the cmd handler work below
 /// (WP1 step 6); this stores the engine-owned selection.
-fn cmd_set_beep_device(_core: &AudioCore, els: &mut EngineLoopState, device: Option<String>) {
-    els.current.beep_selected_device = device;
+/// Select the beep output device (`None` = same as LTC, SD1). A
+/// dedicated-direction change opens/replaces only the beep unit; a
+/// shared-direction change (`None`, empty, or the LTC device id) closes the
+/// dedicated unit and routes the beep back into the LTC stream's shared
+/// ring. In both directions `is_playing` is never cleared and the LTC
+/// stream is never re-initialised (SD3/F2). On a failed open: publish
+/// `Failed`, notify the GUI once, revert to the previous selection — no
+/// fallback to the LTC device or any other device (SD4).
+fn cmd_set_beep_device(
+    core: &AudioCore,
+    els: &mut EngineLoopState,
+    event_tx: &Sender<AudioEvent>,
+    device: Option<String>,
+) {
+    let ltc_device_id = els.current.selected_device.clone().unwrap_or_default();
+    let shared_direction = match &device {
+        None => true,
+        Some(id) => id.is_empty() || *id == ltc_device_id,
+    };
+
+    if shared_direction {
+        els.previous_beep_device = els.current.beep_selected_device.clone();
+        els.current.beep_selected_device = device.clone();
+        // F2: dropping the dedicated unit only re-routes play_beep into the
+        // shared ring — the LTC stream keeps running and playing.
+        core.close_beep_stream();
+        els.current.beep_stream = BeepStreamStatus::SharedWithLtc;
+        els.last_beep_device_id = None;
+        config::save_beep_device(device.as_deref());
+        els.current.status.set_audio("Beep output: same as LTC");
+        return;
+    }
+
+    let id = device.unwrap_or_default();
+    let sample_rate = els.current.sample_rate;
+    els.previous_beep_device = els.current.beep_selected_device.clone();
+    els.current.beep_selected_device = Some(id.clone());
+
+    match (els.init_beep_output)(core, &id, sample_rate, BUFFER_SIZE) {
+        Ok(_) => {
+            // The dedicated unit opened (typed outcome of the seam call) —
+            // the beep is Running; the unit's own rate lives in audio-core.
+            els.current.beep_stream = BeepStreamStatus::Running;
+            els.last_beep_device_id = Some(id.clone());
+            config::save_beep_device(Some(&id));
+            els.current.status.set_audio(format!("Beep output: {}", id));
+        }
+        Err(e) => {
+            // SD4: publish the failure, notify the GUI once, revert — never
+            // open the beep on the LTC device or any other device.
+            warn!("Beep device '{}' failed to open: {}", id, e);
+            els.current.beep_stream = BeepStreamStatus::Failed(e.clone());
+            let _ = event_tx.send(AudioEvent::StreamError {
+                kind: AudioStreamKind::Beep,
+                message: format!(
+                    "Beep device '{}' failed to open — clap has no beep ({})",
+                    id, e
+                ),
+            });
+            els.current.beep_selected_device = els.previous_beep_device.take();
+            let prev = els.current.beep_selected_device.clone();
+            let prev_dedicated = match &prev {
+                Some(p) => !p.is_empty() && *p != ltc_device_id,
+                None => false,
+            };
+            if prev_dedicated {
+                let prev = prev.unwrap_or_default();
+                if (els.init_beep_output)(core, &prev, sample_rate, BUFFER_SIZE).is_ok() {
+                    els.last_beep_device_id = Some(prev);
+                    els.current.beep_stream = BeepStreamStatus::Running;
+                }
+            } else {
+                core.close_beep_stream();
+                els.current.beep_stream = BeepStreamStatus::SharedWithLtc;
+                els.last_beep_device_id = None;
+            }
+            els.current
+                .status
+                .set_audio("Beep device failed to open — clap has no beep");
+        }
+    }
 }
 
 fn cmd_refresh_devices(els: &mut EngineLoopState) {
@@ -6290,6 +6387,280 @@ mod tests {
 
         assert!(try_init_device(&core, &mut els));
         assert_eq!(*seen.lock().unwrap(), vec![Some("b".to_string())]);
+    }
+
+    // ── cmd_set_beep_device (WP1 step 6) ──────────────────────────────────
+
+    /// Records every init_output (LTC) call device id and every
+    /// init_beep_output call device id — the typed proof of which streams a
+    /// command (re)opened.
+    struct InitCallLog {
+        ltc: Arc<std::sync::Mutex<Vec<String>>>,
+        beep: Arc<std::sync::Mutex<Vec<String>>>,
+        fail_beep_ids: Vec<String>,
+    }
+
+    impl InitCallLog {
+        fn new(fail_beep_ids: Vec<String>) -> Self {
+            Self {
+                ltc: Arc::new(std::sync::Mutex::new(Vec::new())),
+                beep: Arc::new(std::sync::Mutex::new(Vec::new())),
+                fail_beep_ids,
+            }
+        }
+
+        fn ltc_init(&self) -> AudioInitFn {
+            let ltc = Arc::clone(&self.ltc);
+            Box::new(move |_core, id, _beep, _rate, _buf| {
+                ltc.lock().unwrap().push(id.to_string());
+                Ok(48000)
+            })
+        }
+
+        fn beep_init(&self) -> BeepInitFn {
+            let beep = Arc::clone(&self.beep);
+            let fail = self.fail_beep_ids.clone();
+            Box::new(move |_core, id, _rate, _buf| {
+                beep.lock().unwrap().push(id.to_string());
+                if fail.iter().any(|f| f == id) {
+                    Err(format!("fake beep open failure for {id}"))
+                } else {
+                    Ok(48000)
+                }
+            })
+        }
+
+        fn ltc_calls(&self) -> Vec<String> {
+            self.ltc.lock().unwrap().clone()
+        }
+
+        fn beep_calls(&self) -> Vec<String> {
+            self.beep.lock().unwrap().clone()
+        }
+    }
+
+    fn els_for_beep_switch(log: &InitCallLog) -> EngineLoopState {
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.devices = vec![
+            audio_device("ltc"),
+            audio_device("beep1"),
+            audio_device("beep2"),
+        ];
+        els.current.selected_device = Some("ltc".to_string());
+        els.current.is_playing = true;
+        els.audio_init = log.ltc_init();
+        els.init_beep_output = log.beep_init();
+        els
+    }
+
+    #[test]
+    fn set_beep_device_shared_to_dedicated_never_touches_ltc_stream() {
+        let log = InitCallLog::new(vec![]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+
+        cmd_set_beep_device(
+            &core,
+            &mut els,
+            &event_tx_unused(),
+            Some("beep1".to_string()),
+        );
+
+        assert_eq!(els.current.beep_selected_device, Some("beep1".to_string()));
+        assert_eq!(els.current.beep_stream, BeepStreamStatus::Running);
+        assert!(
+            log.ltc_calls().is_empty(),
+            "a beep switch must never re-initialise the LTC stream (SD3), got {:?}",
+            log.ltc_calls()
+        );
+        assert_eq!(log.beep_calls(), vec!["beep1".to_string()]);
+        assert!(
+            els.current.is_playing,
+            "playback must keep running across a beep switch (SD3)"
+        );
+    }
+
+    #[test]
+    fn set_beep_device_dedicated_to_dedicated_reopens_only_the_beep_unit() {
+        let log = InitCallLog::new(vec![]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+        els.current.beep_selected_device = Some("beep1".to_string());
+        els.last_beep_device_id = Some("beep1".to_string());
+
+        cmd_set_beep_device(
+            &core,
+            &mut els,
+            &event_tx_unused(),
+            Some("beep2".to_string()),
+        );
+
+        assert_eq!(els.current.beep_selected_device, Some("beep2".to_string()));
+        assert_eq!(els.current.beep_stream, BeepStreamStatus::Running);
+        assert_eq!(log.beep_calls(), vec!["beep2".to_string()]);
+        assert!(log.ltc_calls().is_empty());
+        assert!(els.current.is_playing);
+    }
+
+    #[test]
+    fn set_beep_device_dedicated_to_shared_closes_and_keeps_ltc_playing() {
+        let log = InitCallLog::new(vec![]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+        els.current.beep_selected_device = Some("beep1".to_string());
+        els.last_beep_device_id = Some("beep1".to_string());
+
+        cmd_set_beep_device(&core, &mut els, &event_tx_unused(), None);
+
+        assert_eq!(els.current.beep_selected_device, None);
+        assert_eq!(
+            els.current.beep_stream,
+            BeepStreamStatus::SharedWithLtc,
+            "dedicated→shared flips back to the shared ring (F2)"
+        );
+        assert!(
+            log.beep_calls().is_empty(),
+            "dedicated→shared must not open any stream"
+        );
+        assert!(log.ltc_calls().is_empty());
+        assert!(els.current.is_playing);
+    }
+
+    #[test]
+    fn set_beep_device_failure_reverts_and_publishes_failed_never_ltc_fallback() {
+        let log = InitCallLog::new(vec!["beepX".to_string()]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+        els.current.beep_selected_device = Some("beep1".to_string());
+        els.last_beep_device_id = Some("beep1".to_string());
+
+        cmd_set_beep_device(
+            &core,
+            &mut els,
+            &event_tx_unused(),
+            Some("beepX".to_string()),
+        );
+
+        assert_eq!(
+            els.current.beep_selected_device,
+            Some("beep1".to_string()),
+            "a failed beep switch reverts to the previous selection"
+        );
+        // The previous dedicated device re-opened successfully, so the final
+        // published state is Running again; the failure itself was published
+        // as a Failed status write plus exactly one notification event (see
+        // set_beep_device_failure_emits_one_notification_per_failure).
+        assert_eq!(els.current.beep_stream, BeepStreamStatus::Running);
+        assert_eq!(
+            log.beep_calls(),
+            vec!["beepX".to_string(), "beep1".to_string()],
+            "exactly the failed id and the previous id are attempted — never the LTC device id"
+        );
+        assert!(
+            !log.beep_calls().iter().any(|id| id == "ltc"),
+            "SD4: the LTC device id is never attempted as a beep fallback"
+        );
+        assert!(log.ltc_calls().is_empty());
+        assert!(els.current.is_playing);
+    }
+
+    #[test]
+    fn set_beep_device_failure_with_failing_previous_stays_failed() {
+        let log = InitCallLog::new(vec!["beepX".to_string(), "beep1".to_string()]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+        els.current.beep_selected_device = Some("beep1".to_string());
+        els.last_beep_device_id = Some("beep1".to_string());
+
+        cmd_set_beep_device(
+            &core,
+            &mut els,
+            &event_tx_unused(),
+            Some("beepX".to_string()),
+        );
+
+        assert_eq!(els.current.beep_selected_device, Some("beep1".to_string()));
+        assert!(
+            matches!(els.current.beep_stream, BeepStreamStatus::Failed(_)),
+            "when the reverted selection also fails to open, Failed stays published (SD4)"
+        );
+        assert!(log.ltc_calls().is_empty());
+        assert!(els.current.is_playing);
+    }
+
+    #[test]
+    fn set_beep_device_none_equal_to_ltc_id_both_route_shared() {
+        let log = InitCallLog::new(vec![]);
+        let core = AudioCore::new();
+        // Explicit Some(ltc-id) is a shared-direction change, not a second open.
+        let mut els = els_for_beep_switch(&log);
+        cmd_set_beep_device(&core, &mut els, &event_tx_unused(), Some("ltc".to_string()));
+        assert_eq!(
+            els.current.beep_selected_device,
+            Some("ltc".to_string()),
+            "the user's explicit 'same as LTC by id' choice is stored"
+        );
+        assert_eq!(els.current.beep_stream, BeepStreamStatus::SharedWithLtc);
+        assert!(log.beep_calls().is_empty());
+        assert!(log.ltc_calls().is_empty());
+    }
+
+    #[test]
+    fn set_beep_device_success_persists_selection() {
+        init_test_config();
+        let log = InitCallLog::new(vec![]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+
+        cmd_set_beep_device(
+            &core,
+            &mut els,
+            &event_tx_unused(),
+            Some("beep1".to_string()),
+        );
+        assert_eq!(
+            crate::config::load().beep_device_id,
+            Some("beep1".to_string()),
+            "a successful switch must persist the selection"
+        );
+
+        cmd_set_beep_device(&core, &mut els, &event_tx_unused(), None);
+        assert_eq!(
+            crate::config::load().beep_device_id,
+            None,
+            "switching back to shared must persist None"
+        );
+    }
+
+    #[test]
+    fn set_beep_device_failure_emits_one_notification_per_failure() {
+        let log = InitCallLog::new(vec!["beepX".to_string()]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        cmd_set_beep_device(&core, &mut els, &tx, Some("beepX".to_string()));
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let beep_failures = events
+            .iter()
+            .filter(|ev| {
+                matches!(
+                    ev,
+                    AudioEvent::StreamError {
+                        kind: AudioStreamKind::Beep,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            beep_failures, 1,
+            "exactly one GUI notification per failure transition (SD4), got {events:?}"
+        );
     }
 
     #[test]
