@@ -1034,6 +1034,7 @@ impl UnitBuilder for CpalUnitBuilder {
             kind,
             events,
             err_handler: Box::new(err_handler),
+            last_underrun_emit: Arc::new(Mutex::new(None)),
         };
 
         let stream = build_stream_for_format(
@@ -1059,6 +1060,9 @@ impl UnitBuilder for CpalUnitBuilder {
 /// Everything the audio callback and its bookkeeping need: the shared
 /// flags/counters, the stream kind (event identity) and the error handler,
 /// threaded into both stream builders as one request.
+/// Production underrun-event throttle for the dedicated beep stream (F3).
+const UNDERRUN_EVENT_THROTTLE: Duration = Duration::from_millis(500);
+
 struct StreamContext {
     streaming: Arc<AtomicBool>,
     underrun_count: Arc<AtomicU64>,
@@ -1066,6 +1070,58 @@ struct StreamContext {
     kind: AudioStreamKind,
     events: Arc<Mutex<Vec<AudioEvent>>>,
     err_handler: Box<dyn Fn(cpal::Error) + Send>,
+    /// Last rate-limited underrun-event emission (dedicated beep only).
+    last_underrun_emit: Arc<Mutex<Option<Instant>>>,
+}
+
+/// Dedicated beep callback body for one block: pops only its own ring
+/// (sums nothing, F2), zero-fills beyond the ring. Returns whether the
+/// block ran short (underrun).
+fn beep_callback_block<T: cpal::SizedSample + cpal::FromSample<f32>>(
+    beep_consumer: &mut HeapCons<f32>,
+    data: &mut [T],
+) -> bool {
+    let mut underrun = false;
+    for sample in data.iter_mut() {
+        match beep_consumer.try_pop() {
+            Some(v) => *sample = T::from_sample(v),
+            None => {
+                underrun = true;
+                *sample = T::from_sample(0.0);
+            }
+        }
+    }
+    underrun
+}
+
+/// Rate-limit decision for the dedicated beep stream's underrun event
+/// (F3): at most one `Underrun { kind: Beep }` per `throttle` window.
+/// `last` is the instant of the last emitted event; `now` is injected so
+/// tests drive a virtual clock. Strict `>` at the boundary.
+fn beep_underrun_event_due(last: Option<Instant>, now: Instant, throttle: Duration) -> bool {
+    match last {
+        None => true,
+        Some(t) => now.duration_since(t) > throttle,
+    }
+}
+
+/// Emit the rate-limited underrun event and record the emission instant.
+fn emit_beep_underrun_event(
+    last: &mut Option<Instant>,
+    now: Instant,
+    throttle: Duration,
+    events: &Arc<Mutex<Vec<AudioEvent>>>,
+) {
+    if !beep_underrun_event_due(*last, now, throttle) {
+        return;
+    }
+    *last = Some(now);
+    warn!("Dedicated beep stream: callback underrun (rate-limited report)");
+    if let Ok(mut ev) = events.lock() {
+        ev.push(AudioEvent::Underrun {
+            kind: AudioStreamKind::Beep,
+        });
+    }
 }
 
 fn build_stream_for_format(
@@ -1100,6 +1156,7 @@ where
         kind,
         events,
         err_handler,
+        last_underrun_emit,
     } = ctx;
     let (ltc_consumer, beep_consumer) = match role {
         StreamRole::Both {
@@ -1133,25 +1190,20 @@ where
                     }
                 } else if let Some(beep) = &mut beep_consumer {
                     // Dedicated beep stream: pops only its ring, sums
-                    // nothing (F2). Underruns are counted per unit; the
-                    // event emission is rate-limited (F3).
-                    for sample in data.iter_mut() {
-                        match beep.try_pop() {
-                            Some(v) => *sample = T::from_sample(v),
-                            None => {
-                                underrun_this_block = true;
-                                *sample = T::from_sample(0.0);
-                            }
-                        }
-                    }
+                    // nothing (F2). Underruns are counted per unit and
+                    // reported rate-limited (F3).
+                    underrun_this_block = beep_callback_block(beep, data);
                 }
 
                 if underrun_this_block && streaming.load(Ordering::Relaxed) {
                     underrun_count.fetch_add(1, Ordering::Relaxed);
+                    if kind == AudioStreamKind::Beep {
+                        let mut last = last_underrun_emit
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        emit_beep_underrun_event(&mut last, Instant::now(), UNDERRUN_EVENT_THROTTLE, &events);
+                    }
                 }
-                // `kind`/`events` are reserved for the rate-limited beep
-                // underrun event emission (F3, WP1 step 3).
-                let _ = (&kind, &events);
             },
             err_handler,
             None,
@@ -2366,6 +2418,89 @@ mod tests {
     }
 
     // ── AudioEvent types ──────────────────────────────────────────────────
+
+    // ── Dedicated beep callback (WP1 step 3, device-free) ─────────────────
+
+    #[test]
+    fn test_beep_callback_block_pops_only_its_ring() {
+        let rb = HeapRb::<f32>::new(64);
+        let (mut prod, mut cons) = rb.split();
+        // Interleaved stereo sine-ish content, nonzero.
+        let samples: Vec<f32> = (0..40).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+        assert_eq!(prod.push_slice(&samples), samples.len());
+
+        let mut data = vec![0.0f32; 48];
+        let underrun = beep_callback_block(&mut cons, &mut data);
+        assert_eq!(&data[..40], &samples[..40], "ring content must pass through untouched");
+        assert!(
+            data[40..].iter().all(|&v| v == 0.0),
+            "samples beyond the ring must be silence"
+        );
+        assert!(underrun, "a short block must report an underrun");
+    }
+
+    #[test]
+    fn test_beep_callback_block_full_block_no_underrun() {
+        let rb = HeapRb::<f32>::new(64);
+        let (mut prod, mut cons) = rb.split();
+        let samples: Vec<f32> = vec![0.25; 32];
+        prod.push_slice(&samples);
+        let mut data = vec![0.0f32; 32];
+        let underrun = beep_callback_block(&mut cons, &mut data);
+        assert!(!underrun);
+        assert!(data.iter().all(|&v| v == 0.25));
+    }
+
+    /// Throttle table (F3): at most one Underrun event per window. The
+    /// clock is injected so the test is deterministic.
+    #[test]
+    fn test_beep_underrun_event_rate_limit() {
+        let t0 = Instant::now();
+        let throttle = Duration::from_millis(500);
+        let mut last: Option<Instant> = None;
+
+        // First underrun emits immediately.
+        assert!(beep_underrun_event_due(last, t0, throttle));
+        last = Some(t0);
+        // Back-to-back block inside the window is throttled.
+        assert!(!beep_underrun_event_due(last, t0 + Duration::from_millis(100), throttle));
+        // Exactly at the boundary: still throttled (strict >).
+        assert!(!beep_underrun_event_due(last, t0 + throttle, throttle));
+        // Past the window emits again.
+        assert!(beep_underrun_event_due(
+            last,
+            t0 + throttle + Duration::from_millis(1),
+            throttle
+        ));
+    }
+
+    #[test]
+    fn test_emit_beep_underrun_event_pushes_once_per_window() {
+        let events: Arc<Mutex<Vec<AudioEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let t0 = Instant::now();
+        let throttle = Duration::from_millis(500);
+        let mut last: Option<Instant> = None;
+
+        emit_beep_underrun_event(&mut last, t0, throttle, &events);
+        emit_beep_underrun_event(&mut last, t0 + Duration::from_millis(100), throttle, &events);
+        emit_beep_underrun_event(&mut last, t0 + Duration::from_millis(200), throttle, &events);
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1, "back-to-back underrun blocks emit one event (F3)");
+            assert!(matches!(
+                ev[0],
+                AudioEvent::Underrun {
+                    kind: AudioStreamKind::Beep
+                }
+            ));
+        }
+        emit_beep_underrun_event(&mut last, t0 + throttle + Duration::from_millis(1), throttle, &events);
+        assert_eq!(
+            events.lock().unwrap().len(),
+            2,
+            "a block after the window emits another event"
+        );
+    }
 
     // ── Two-stream state (WP1 step 2, device-free fakes) ──────────────────
 
