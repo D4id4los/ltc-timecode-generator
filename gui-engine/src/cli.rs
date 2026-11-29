@@ -497,18 +497,18 @@ pub fn run_headless(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
         for event in core.drain_events() {
             match event {
-                audio_core::AudioEvent::StreamError(msg) => {
+                audio_core::AudioEvent::StreamError { message: msg, .. } => {
                     error!("Audio stream error: {}", msg);
                 }
                 audio_core::AudioEvent::StreamDied => {
                     error!("Audio stream died");
                     break;
                 }
-                audio_core::AudioEvent::StreamDead => {
+                audio_core::AudioEvent::StreamDead { .. } => {
                     error!("Audio stream permanently dead");
                     break;
                 }
-                audio_core::AudioEvent::Underrun => {
+                audio_core::AudioEvent::Underrun { .. } => {
                     warn!("Audio underrun detected");
                 }
                 audio_core::AudioEvent::FramesDropped { total } => {

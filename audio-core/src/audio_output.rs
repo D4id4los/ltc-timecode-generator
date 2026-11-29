@@ -1,5 +1,7 @@
 use crate::ltc_encoder::{self, generate_ltc_frame_stereo, increment_timecode};
-use crate::{AudioDeviceInfo, AudioEvent, ChannelSel, Timecode};
+use crate::{
+    AudioDeviceInfo, AudioEvent, AudioStreamKind, ChannelSel, Timecode,
+};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use keepawake::{Builder as WakeBuilder, KeepAwake};
 use log::{error, info, warn};
@@ -159,7 +161,10 @@ impl AudioCore {
             if now.duration_since(*last) > Duration::from_secs(1) {
                 error!("Audio output stream error: {}", err);
                 if let Ok(mut ev) = events_for_err.lock() {
-                    ev.push(AudioEvent::StreamError(err.to_string()));
+                    ev.push(AudioEvent::StreamError {
+                    kind: AudioStreamKind::Ltc,
+                    message: err.to_string(),
+                });
                 }
                 *last = now;
             }
@@ -1276,7 +1281,10 @@ fn run_watchdog_tick(
             warn!("LTC scheduler: recovery attempt {}/3", attempt);
             let reason = watchdog_reason(STALL_TIMEOUT, attempt, MAX_ATTEMPTS);
             if let Ok(mut ev) = events.lock() {
-                ev.push(AudioEvent::RecoveryNeeded { reason });
+                ev.push(AudioEvent::RecoveryNeeded {
+                kind: AudioStreamKind::Ltc,
+                reason,
+            });
             }
             WatchdogOutcome::Recover { backoff }
         }
@@ -1284,7 +1292,7 @@ fn run_watchdog_tick(
             error!("LTC scheduler: audio callback has not fired for 500ms — stream appears dead");
             error!("LTC scheduler: 3 recovery attempts exhausted — stream permanently dead");
             if let Ok(mut ev) = events.lock() {
-                ev.push(AudioEvent::StreamDead);
+                ev.push(AudioEvent::StreamDead { kind: AudioStreamKind::Ltc });
             }
             WatchdogOutcome::Dead
         }
@@ -1305,7 +1313,7 @@ fn detect_underruns(
             new_underruns, current_underrun
         );
         if let Ok(mut ev) = events.lock() {
-            ev.push(AudioEvent::Underrun);
+            ev.push(AudioEvent::Underrun { kind: AudioStreamKind::Ltc });
         }
         *last_underrun_value = current_underrun;
     }
@@ -1984,10 +1992,20 @@ mod tests {
 
         // Inject an event (same-crate test: direct field access) so the
         // second drain actually has something to observe.
-        core.events.lock().unwrap().push(AudioEvent::Underrun);
+        core.events
+            .lock()
+            .unwrap()
+            .push(AudioEvent::Underrun {
+                kind: AudioStreamKind::Ltc,
+            });
         let drained = core.drain_events();
         assert_eq!(drained.len(), 1, "injected event must be drained once");
-        assert!(matches!(drained[0], AudioEvent::Underrun));
+        assert!(matches!(
+            drained[0],
+            AudioEvent::Underrun {
+                kind: AudioStreamKind::Ltc
+            }
+        ));
 
         assert!(core.drain_events().is_empty(), "drain must be consuming");
     }

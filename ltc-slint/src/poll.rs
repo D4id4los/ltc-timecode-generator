@@ -9,7 +9,7 @@ use gui_engine::edit_state::EditState;
 use gui_engine::log_buffer::LogBuffer;
 use gui_engine::state::AppStateSnapshot;
 use gui_engine::timecode;
-use gui_engine::{ArcSwap, AudioEvent, ChannelSel, SAMPLE_RATE_OPTIONS};
+use gui_engine::{ArcSwap, AudioEvent, AudioStreamKind, ChannelSel, SAMPLE_RATE_OPTIONS};
 use gui_engine::{JobKind, JobPhase, UnitState};
 use log::info;
 use slint::{ModelRc, SharedString, VecModel};
@@ -330,17 +330,17 @@ fn build_offload_device_status(
 /// Map an audio event to its toast (message, severity) pair.
 fn audio_event_to_notification(event: &AudioEvent) -> (String, &'static str) {
     match event {
-        AudioEvent::StreamError(m) => (m.clone(), "error"),
+        AudioEvent::StreamError { message: m, .. } => (m.clone(), "error"),
         AudioEvent::StreamDied => ("Audio stream died".to_string(), "error"),
         AudioEvent::StreamRecovering { attempt } => (
             format!("Stream recovering (attempt {})", attempt),
             "warning",
         ),
-        AudioEvent::StreamDead => ("Audio device unreachable".to_string(), "error"),
-        AudioEvent::RecoveryNeeded { reason } => {
+        AudioEvent::StreamDead { .. } => ("Audio device unreachable".to_string(), "error"),
+        AudioEvent::RecoveryNeeded { reason, .. } => {
             (format!("Audio recovery needed: {}", reason), "warning")
         }
-        AudioEvent::Underrun => ("Audio underrun".to_string(), "warning"),
+        AudioEvent::Underrun { .. } => ("Audio underrun".to_string(), "warning"),
         AudioEvent::FramesDropped { total } => (format!("{} frames dropped", total), "warning"),
     }
 }
@@ -1445,10 +1445,15 @@ mod tests {
 
     #[test]
     fn audio_event_notifications_map_severity() {
-        let (msg, sev) = audio_event_to_notification(&AudioEvent::Underrun);
+        let (msg, sev) = audio_event_to_notification(&AudioEvent::Underrun {
+        kind: AudioStreamKind::Ltc,
+    });
         assert_eq!(sev, "warning");
         assert!(!msg.is_empty());
-        let (msg, sev) = audio_event_to_notification(&AudioEvent::StreamError("x".into()));
+        let (msg, sev) = audio_event_to_notification(&AudioEvent::StreamError {
+        kind: AudioStreamKind::Ltc,
+        message: "x".into(),
+    });
         assert_eq!(sev, "error");
         assert_eq!(msg, "x");
     }

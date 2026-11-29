@@ -42,15 +42,49 @@ impl ChannelSel {
     }
 }
 
+/// Which of the two output streams (LTC or dedicated beep) an audio event
+/// belongs to. Events that only the LTC scheduler emits answer `Ltc` via
+/// [`AudioEvent::stream_kind`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioStreamKind {
+    Ltc,
+    Beep,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AudioEvent {
-    StreamError(String),
+    StreamError {
+        kind: AudioStreamKind,
+        message: String,
+    },
+    /// Legacy variant with no production emitter; kept for compatibility.
     StreamDied,
+    /// Legacy variant with no production emitter; kept for compatibility.
     StreamRecovering { attempt: u8 },
-    StreamDead,
-    RecoveryNeeded { reason: String },
-    Underrun,
+    StreamDead { kind: AudioStreamKind },
+    RecoveryNeeded {
+        kind: AudioStreamKind,
+        reason: String,
+    },
+    Underrun { kind: AudioStreamKind },
+    /// Emitted only by the LTC scheduler (always LTC-kind).
     FramesDropped { total: u64 },
+}
+
+impl AudioEvent {
+    /// The stream this event belongs to. Variants that carry no
+    /// [`AudioStreamKind`] (`StreamDied`, `StreamRecovering`,
+    /// `FramesDropped`) are LTC-only by definition.
+    pub fn stream_kind(&self) -> AudioStreamKind {
+        match self {
+            AudioEvent::StreamError { kind, .. }
+            | AudioEvent::StreamDead { kind }
+            | AudioEvent::RecoveryNeeded { kind, .. }
+            | AudioEvent::Underrun { kind } => *kind,
+            AudioEvent::StreamDied | AudioEvent::StreamRecovering { .. } => AudioStreamKind::Ltc,
+            AudioEvent::FramesDropped { .. } => AudioStreamKind::Ltc,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -296,6 +330,66 @@ mod tests {
         p.cancel();
         p.cancel();
         assert!(p.cancel_flag.load(Ordering::Relaxed));
+    }
+
+    // ── AudioStreamKind / AudioEvent ──────────────────────────────────────
+
+    #[test]
+    fn test_audio_event_stream_kind_per_variant() {
+        use AudioStreamKind::{Beep, Ltc};
+        let events = [
+            (
+                AudioEvent::StreamError {
+                    kind: Beep,
+                    message: "x".into(),
+                },
+                Beep,
+            ),
+            (AudioEvent::StreamDied, Ltc),
+            (AudioEvent::StreamRecovering { attempt: 1 }, Ltc),
+            (AudioEvent::StreamDead { kind: Beep }, Beep),
+            (
+                AudioEvent::RecoveryNeeded {
+                    kind: Beep,
+                    reason: "r".into(),
+                },
+                Beep,
+            ),
+            (AudioEvent::Underrun { kind: Ltc }, Ltc),
+            (AudioEvent::FramesDropped { total: 3 }, Ltc),
+        ];
+        for (ev, kind) in events {
+            assert_eq!(
+                ev.stream_kind(),
+                kind,
+                "stream_kind wrong for {ev:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_audio_event_serde_roundtrip_all_variants() {
+        use AudioStreamKind::{Beep, Ltc};
+        let events = vec![
+            AudioEvent::StreamError {
+                kind: Ltc,
+                message: "boom".into(),
+            },
+            AudioEvent::StreamDied,
+            AudioEvent::StreamRecovering { attempt: 2 },
+            AudioEvent::StreamDead { kind: Beep },
+            AudioEvent::RecoveryNeeded {
+                kind: Beep,
+                reason: "stalled".into(),
+            },
+            AudioEvent::Underrun { kind: Beep },
+            AudioEvent::FramesDropped { total: 100 },
+        ];
+        for ev in events {
+            let json = serde_json::to_string(&ev).unwrap();
+            let back: AudioEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, ev);
+        }
     }
 
     // ── ChannelSel ────────────────────────────────────────────────────────

@@ -21,7 +21,8 @@ use std::sync::atomic::AtomicBool;
 // ── Types ──────────────────────────────────────────────────────────────────
 
 pub use types::{
-    AudioDeviceInfo, AudioEvent, ChannelSel, DecodeConfig, DecodeProgress, LtcDecodeError, Timecode,
+    AudioDeviceInfo, AudioEvent, AudioStreamKind, ChannelSel, DecodeConfig, DecodeProgress,
+    LtcDecodeError, Timecode,
 };
 
 // ── Chunked LTC decode ────────────────────────────────────────────────────

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use audio_core::LtcDecodeError;
-use audio_core::{AudioCore, AudioEvent, DecodeConfig, LtcDetectionResult};
+use audio_core::{AudioCore, AudioEvent, AudioStreamKind, DecodeConfig, LtcDetectionResult};
 use log::{error, info, warn};
 
 use crate::command::{ConverterCommand, GuiCommand};
@@ -1616,7 +1616,10 @@ fn ensure_audio_init(
     state
         .status
         .set_audio(format!("Audio init failed: {}", last_error));
-    let _ = event_tx.send(AudioEvent::StreamError(last_error.clone()));
+    let _ = event_tx.send(AudioEvent::StreamError {
+        kind: audio_core::AudioStreamKind::Ltc,
+        message: last_error.clone(),
+    });
     false
 }
 
@@ -1664,7 +1667,7 @@ enum RecoveryAction {
 
 fn recovery_action(event: &AudioEvent, attempts: u8) -> Option<RecoveryAction> {
     match event {
-        AudioEvent::StreamDead => Some(RecoveryAction::HardReset),
+        AudioEvent::StreamDead { .. } => Some(RecoveryAction::HardReset),
         AudioEvent::RecoveryNeeded { .. } | AudioEvent::StreamDied => {
             if attempts < MAX_RECOVERY_ATTEMPTS {
                 Some(RecoveryAction::Attempt { next: attempts + 1 })
@@ -1683,16 +1686,18 @@ fn handle_event(
     els: &mut EngineLoopState,
 ) {
     let event_str = match &event {
-        AudioEvent::StreamError(msg) => format!("Audio stream error: {}", msg),
+        AudioEvent::StreamError { message: msg, .. } => {
+            format!("Audio stream error: {}", msg)
+        }
         AudioEvent::StreamDied => "Audio stream died".to_string(),
         AudioEvent::StreamRecovering { attempt } => {
             format!("Stream recovering (attempt {})", attempt)
         }
-        AudioEvent::StreamDead => "Audio stream permanently dead".to_string(),
-        AudioEvent::RecoveryNeeded { reason } => {
+        AudioEvent::StreamDead { .. } => "Audio stream permanently dead".to_string(),
+        AudioEvent::RecoveryNeeded { reason, .. } => {
             format!("Recovery needed: {}", reason)
         }
-        AudioEvent::Underrun => "Audio underrun".to_string(),
+        AudioEvent::Underrun { .. } => "Audio underrun".to_string(),
         AudioEvent::FramesDropped { total } => format!("{} frames dropped", total),
     };
 
@@ -6096,6 +6101,7 @@ mod tests {
         vec![
             AudioEvent::StreamDied,
             AudioEvent::RecoveryNeeded {
+                kind: AudioStreamKind::Ltc,
                 reason: "seam test".to_string(),
             },
         ]
@@ -6105,7 +6111,12 @@ mod tests {
     fn test_recovery_action_stream_dead_is_always_hard_reset() {
         for attempts in 0..=MAX_RECOVERY_ATTEMPTS {
             assert_eq!(
-                recovery_action(&AudioEvent::StreamDead, attempts),
+                recovery_action(
+                &AudioEvent::StreamDead {
+                    kind: AudioStreamKind::Ltc,
+                },
+                attempts,
+            ),
                 Some(RecoveryAction::HardReset),
                 "StreamDead must hard-reset without consuming a soft attempt (attempts={attempts})"
             );
@@ -6139,8 +6150,13 @@ mod tests {
     #[test]
     fn test_recovery_action_ignores_non_recovery_events() {
         let events = [
-            AudioEvent::Underrun,
-            AudioEvent::StreamError("x".to_string()),
+            AudioEvent::Underrun {
+                kind: audio_core::AudioStreamKind::Ltc,
+            },
+            AudioEvent::StreamError {
+                kind: audio_core::AudioStreamKind::Ltc,
+                message: "x".to_string(),
+            },
             AudioEvent::StreamRecovering { attempt: 1 },
             AudioEvent::FramesDropped { total: 3 },
         ];

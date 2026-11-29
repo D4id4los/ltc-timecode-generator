@@ -343,7 +343,7 @@ fn sync_offload_shadows(sh: &mut Shadows, snap: &AppStateSnapshot) {
 /// deserves one. Pure decision — the caller performs the mutation.
 fn audio_event_to_notification(evt: &AudioEvent) -> Option<(NotificationType, String)> {
     match evt {
-        AudioEvent::StreamError(msg) => Some((
+        AudioEvent::StreamError { message: msg, .. } => Some((
             NotificationType::Error,
             format!("Audio stream error: {}", msg),
         )),
@@ -355,15 +355,15 @@ fn audio_event_to_notification(evt: &AudioEvent) -> Option<(NotificationType, St
             NotificationType::Warning,
             format!("Audio stream recovering (attempt {})", attempt),
         )),
-        AudioEvent::StreamDead => Some((
+        AudioEvent::StreamDead { .. } => Some((
             NotificationType::Error,
             "Fatal: audio device unreachable".to_string(),
         )),
-        AudioEvent::RecoveryNeeded { reason } => Some((
+        AudioEvent::RecoveryNeeded { reason, .. } => Some((
             NotificationType::Warning,
             format!("Audio recovery needed: {}", reason),
         )),
-        AudioEvent::Underrun => Some((
+        AudioEvent::Underrun { .. } => Some((
             NotificationType::Warning,
             "Audio underrun — samples not keeping up".to_string(),
         )),
@@ -1667,23 +1667,37 @@ mod tests {
 
     #[test]
     fn audio_event_to_notification_maps_all_variants() {
-        let (nt, _) = audio_event_to_notification(&AudioEvent::StreamError("boom".into())).unwrap();
+        let (nt, _) = audio_event_to_notification(&AudioEvent::StreamError {
+            kind: gui_engine::AudioStreamKind::Ltc,
+            message: "boom".into(),
+        })
+        .unwrap();
         assert_eq!(nt, NotificationType::Error);
         let (nt, _) = audio_event_to_notification(&AudioEvent::StreamDied).unwrap();
         assert_eq!(nt, NotificationType::Error);
         let (nt, _) =
             audio_event_to_notification(&AudioEvent::StreamRecovering { attempt: 2 }).unwrap();
         assert_eq!(nt, NotificationType::Warning);
-        let (nt, _) = audio_event_to_notification(&AudioEvent::StreamDead).unwrap();
+        let (nt, _) = audio_event_to_notification(&AudioEvent::StreamDead {
+            kind: gui_engine::AudioStreamKind::Ltc,
+        })
+        .unwrap();
         assert_eq!(nt, NotificationType::Error);
         let (nt, _) =
-            audio_event_to_notification(&AudioEvent::RecoveryNeeded { reason: "x".into() })
-                .unwrap();
+            audio_event_to_notification(&AudioEvent::RecoveryNeeded {
+            kind: gui_engine::AudioStreamKind::Ltc,
+            reason: "x".into(),
+        })
+        .unwrap();
         assert_eq!(nt, NotificationType::Warning);
-        let (nt, _) = audio_event_to_notification(&AudioEvent::Underrun).unwrap();
+        let (nt, _) = audio_event_to_notification(&AudioEvent::Underrun {
+            kind: gui_engine::AudioStreamKind::Ltc,
+        })
+        .unwrap();
         assert_eq!(nt, NotificationType::Warning);
         let (nt, msg) =
-            audio_event_to_notification(&AudioEvent::FramesDropped { total: 7 }).unwrap();
+            audio_event_to_notification(&AudioEvent::FramesDropped { total: 7 })
+        .unwrap();
         assert_eq!(nt, NotificationType::Warning);
         assert!(
             msg.contains('7'),

@@ -2005,6 +2005,7 @@ fn test_recovery_needed_event_increments_published_counter() {
     let eng = spawn_engine_with_event_seam(Arc::clone(&queue));
 
     queue.lock().unwrap().push_back(AudioEvent::RecoveryNeeded {
+        kind: gui_engine::AudioStreamKind::Ltc,
         reason: "seam test".to_string(),
     });
 
@@ -2029,6 +2030,7 @@ fn test_recovery_attempts_exhaust_at_max() {
         let mut q = queue.lock().unwrap();
         for _ in 0..=MAX_SOFT_RECOVERY_ATTEMPTS {
             q.push_back(AudioEvent::RecoveryNeeded {
+                kind: gui_engine::AudioStreamKind::Ltc,
                 reason: "exhaust".to_string(),
             });
         }
@@ -2042,6 +2044,7 @@ fn test_recovery_attempts_exhaust_at_max() {
     // One more event: the exhausted branch must consume it (forward it to
     // the GUI), freeze the counter at MAX, and stop playback.
     queue.lock().unwrap().push_back(AudioEvent::RecoveryNeeded {
+        kind: gui_engine::AudioStreamKind::Ltc,
         reason: "past max".to_string(),
     });
     wait_for_forwarded_recovery_needed(&eng, "the past-max RecoveryNeeded to be forwarded");
@@ -2070,7 +2073,9 @@ fn test_stream_dead_hard_reset_does_not_bump_counter() {
     let queue: EventQueue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     let eng = spawn_engine_with_event_seam(Arc::clone(&queue));
 
-    queue.lock().unwrap().push_back(AudioEvent::StreamDead);
+    queue.lock().unwrap().push_back(AudioEvent::StreamDead {
+        kind: gui_engine::AudioStreamKind::Ltc,
+    });
     // Ack marker: proves the StreamDead event was processed (commands drain
     // before events within a tick, so the ack snapshot postdates the event).
     eng.tx.send(GuiCommand::SetFpsIndex(2)).unwrap();
@@ -2084,6 +2089,7 @@ fn test_stream_dead_hard_reset_does_not_bump_counter() {
 
     // A following soft event counts from 1 — proving the two paths differ.
     queue.lock().unwrap().push_back(AudioEvent::RecoveryNeeded {
+        kind: gui_engine::AudioStreamKind::Ltc,
         reason: "after hard reset".to_string(),
     });
     let snap = wait_for_snapshot(
