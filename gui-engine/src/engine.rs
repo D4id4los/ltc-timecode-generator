@@ -714,15 +714,17 @@ fn cmd_start_ltc(core: &AudioCore, els: &mut EngineLoopState, event_tx: &Sender<
 
 fn cmd_clap(core: &AudioCore, els: &mut EngineLoopState) {
     let state = &mut els.current;
-    // Beep synthesis now runs at the beep output's own actual rate (F4) —
-    // the requested sample_rate parameter is gone from AudioCore::play_beep.
-    let beep_result = core.play_beep(
-        state.beep_frequency,
-        state.beep_duration,
-        state.beep_volume,
-        state.beep_channel,
-    );
-    let _ = beep_result;
+    // Beep synthesis runs at the beep output's own actual rate (F4). An
+    // unavailable beep (dedicated open failed — SD4, or no audio at all)
+    // keeps every clap bookkeeping step and only reports honestly.
+    let beep_ok = core
+        .play_beep(
+            state.beep_frequency,
+            state.beep_duration,
+            state.beep_volume,
+            state.beep_channel,
+        )
+        .is_ok();
     // Clap animation is GUI-local: only the monotonic trigger counter and
     // the clap log/take/status move here.
     state.clapper.clap_seq = state.clapper.clap_seq.wrapping_add(1);
@@ -747,7 +749,19 @@ fn cmd_clap(core: &AudioCore, els: &mut EngineLoopState) {
     if state.clapper.auto_increment_take {
         state.clapper.take = state.clapper.take.saturating_add(1);
     }
-    state.status.set_audio("Clap!");
+    if beep_ok {
+        state.status.set_audio("Clap!");
+    } else {
+        // SD4: the status line says the beep is unavailable, typed off
+        // state.beep_stream — no string matching.
+        let reason = match &state.beep_stream {
+            BeepStreamStatus::Failed(e) => e.clone(),
+            _ => "audio not initialized".to_string(),
+        };
+        state
+            .status
+            .set_audio(format!("Clap! (no beep: {})", reason));
+    }
 }
 
 fn cmd_set_ltc_device(
@@ -6386,6 +6400,43 @@ mod tests {
             buffer_min: 0,
             buffer_max: 0,
         }
+    }
+
+    #[test]
+    fn clap_with_failed_beep_keeps_bookkeeping_and_beep_failed_status() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.beep_stream = BeepStreamStatus::Failed("fake open failure".to_string());
+        els.current.is_playing = true;
+        let core = AudioCore::new(); // no audio state: play_beep errs
+
+        cmd_clap(&core, &mut els);
+
+        assert_eq!(els.current.clapper.clap_seq, 1, "clap_seq must bump");
+        assert_eq!(els.current.clapper.logs.len(), 1, "one clap log entry");
+        assert!(
+            els.current.is_playing,
+            "a missing beep must not stop the engine"
+        );
+        assert_eq!(
+            els.current.beep_stream,
+            BeepStreamStatus::Failed("fake open failure".to_string()),
+            "a clap must not clear the Failed beep status"
+        );
+        // The status line mentions the missing beep (audio channel written,
+        // clap bookkeeping unaffected — the prose itself is not asserted).
+        assert!(!els.current.status.audio.is_empty());
+    }
+
+    #[test]
+    fn clap_with_shared_beep_keeps_today_s_bookkeeping() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.beep_stream = BeepStreamStatus::SharedWithLtc;
+        let core = AudioCore::new(); // no audio state: play_beep errs
+
+        cmd_clap(&core, &mut els);
+
+        assert_eq!(els.current.clapper.clap_seq, 1);
+        assert_eq!(els.current.clapper.logs.len(), 1);
     }
 
     #[test]
