@@ -540,3 +540,182 @@ fn per_file_selection_routes_through_the_engine_and_blocks_empty() {
     );
     eng.shutdown();
 }
+
+// ── Per-selection LTC source guard (WP4 / SD9) ──────────────────────────
+
+/// Create a tiny video fixture with a mono or stereo AAC track. Requires a
+/// real `ffmpeg`; the caller applies the loud-skip rule.
+fn make_video_clip(path: &Path, channels: usize) {
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=64x64:r=10:duration=0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:duration=0.2:sample_rate=48000",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "mpeg4",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            &channels.to_string(),
+            "-shortest",
+            path.to_str().expect("utf-8 fixture path"),
+        ])
+        .status()
+        .expect("failed to spawn ffmpeg for fixture clip");
+    assert!(
+        status.success(),
+        "ffmpeg fixture creation failed for {}",
+        path.display()
+    );
+}
+
+fn ffmpeg_tooling_available() -> bool {
+    let ok = |bin: &str| {
+        std::process::Command::new(bin)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    ok("ffmpeg") && ok("ffprobe")
+}
+
+/// The per-selection guard through the engine: selecting clips with
+/// differing stream layouts raises `LtcSourceInvalid`; a uniform selection
+/// clears it; deselecting the decode-source clip of a uniform selection
+/// publishes the non-blocking `DecodeSourceDeselected` warning; restoring
+/// the differing selection raises the blocker again.
+#[test]
+fn per_file_selection_ltc_source_guard_blocks_mismatched_layouts() {
+    let _lock = take_config_lock();
+    init_test_config();
+
+    if !ffmpeg_tooling_available() {
+        eprintln!(
+            "--- SKIPPED: per_file_selection_ltc_source_guard_blocks_mismatched_layouts \
+             requires ffmpeg/ffprobe (not on PATH)"
+        );
+        return;
+    }
+
+    let eng = spawn_engine(
+        Arc::new(|_c, _p| Ok(Vec::new())),
+        Arc::new(|_c, _p, _n, _d| Err(JobError::Cancelled)),
+    );
+
+    // Video group: two stereo clips + one mono clip. Consecutive trailing
+    // digits merge into one VideoClipSequence group.
+    let folder = make_persistent_dir("session-ltc-guard-folder");
+    let names = ["C0001.MP4", "C0002.MP4", "C0003.MP4"];
+    make_video_clip(&folder.join(names[0]), 2);
+    make_video_clip(&folder.join(names[1]), 2);
+    make_video_clip(&folder.join(names[2]), 1);
+    eng.tx
+        .send(GuiCommand::Converter(ConverterCommand::SelectFolder(
+            folder.clone(),
+        )))
+        .unwrap();
+    eng.tx
+        .send(GuiCommand::Converter(ConverterCommand::SelectRecording(0)))
+        .unwrap();
+    let selected = wait_for_snapshot(&eng.state, "video group probed", |s| {
+        s.converter.selected_group_idx.is_some()
+            && s.converter.probes.len() == 3
+            && s.converter.probes.iter().all(|p| p.is_some())
+    });
+    assert!(
+        selected.converter.groups[0].files.len() == 3,
+        "fixture group must hold three clips"
+    );
+    // All clips probed and selected: stereo + stereo + mono differ.
+    assert!(
+        selected
+            .converter
+            .readiness
+            .iter()
+            .any(|b| matches!(b, gui_engine::ConvertBlocker::LtcSourceInvalid)),
+        "differing stream layouts across all selected clips must block"
+    );
+    assert!(
+        selected.converter.ltc_source_warning.is_none(),
+        "a blocking guard outcome must not also publish the warning"
+    );
+
+    let group_files = selected.converter.groups[0].files.clone();
+
+    // Deselect the mono clip: the remaining clips share the stereo layout.
+    eng.tx
+        .send(GuiCommand::Converter(ConverterCommand::SetFileSelected {
+            group: 0,
+            path: group_files[2].clone(),
+            selected: false,
+        }))
+        .unwrap();
+    let uniform = wait_for_snapshot(&eng.state, "uniform selection clears blocker", |s| {
+        !s.converter
+            .readiness
+            .iter()
+            .any(|b| matches!(b, gui_engine::ConvertBlocker::LtcSourceInvalid))
+    });
+    assert!(
+        uniform.converter.ltc_source_warning.is_none(),
+        "the decode-source clip is still selected — no warning"
+    );
+
+    // Additionally deselect the decode-source clip (first probed clip):
+    // the remaining selection is uniform, so the warning fires instead.
+    eng.tx
+        .send(GuiCommand::Converter(ConverterCommand::SetFileSelected {
+            group: 0,
+            path: group_files[0].clone(),
+            selected: false,
+        }))
+        .unwrap();
+    let warned = wait_for_snapshot(&eng.state, "decode-source deselected warning", |s| {
+        s.converter.ltc_source_warning
+            == Some(gui_engine::converter::LtcSourceIssue::DecodeSourceDeselected)
+    });
+    assert!(
+        !warned
+            .converter
+            .readiness
+            .iter()
+            .any(|b| matches!(b, gui_engine::ConvertBlocker::LtcSourceInvalid)),
+        "DecodeSourceDeselected is a warning and must not block"
+    );
+
+    // Restore the full selection: differing layouts block again.
+    eng.tx
+        .send(GuiCommand::Converter(ConverterCommand::SetAllGroupFiles {
+            group: 0,
+            selected: true,
+        }))
+        .unwrap();
+    let restored = wait_for_snapshot(&eng.state, "restored selection blocks again", |s| {
+        s.converter
+            .readiness
+            .iter()
+            .any(|b| matches!(b, gui_engine::ConvertBlocker::LtcSourceInvalid))
+    });
+    assert!(
+        restored.converter.ltc_source_warning.is_none(),
+        "the warning must clear when a blocking outcome takes over"
+    );
+    eng.shutdown();
+}
