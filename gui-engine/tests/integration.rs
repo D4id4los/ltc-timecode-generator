@@ -2102,6 +2102,230 @@ fn test_stream_dead_hard_reset_does_not_bump_counter() {
     eng.shutdown();
 }
 
+// ── Beep recovery ladder end-to-end (WP1 step 10) ─────────────────────────
+
+#[test]
+fn beep_recovery_ladder_counts_independently_and_never_stops_ltc() {
+    let queue: EventQueue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let eng = spawn_engine_with_event_seam(Arc::clone(&queue));
+
+    // MAX + 1 Beep-kind soft events: the first MAX count up, the last exhausts.
+    {
+        let mut q = queue.lock().unwrap();
+        for _ in 0..=MAX_SOFT_RECOVERY_ATTEMPTS {
+            q.push_back(AudioEvent::RecoveryNeeded {
+                kind: gui_engine::AudioStreamKind::Beep,
+                reason: "beep ladder".to_string(),
+            });
+        }
+    }
+
+    let snap = wait_for_snapshot(&eng.state, "the beep counter to reach MAX", |s| {
+        s.beep_recovery_attempts == MAX_SOFT_RECOVERY_ATTEMPTS
+    });
+    assert_eq!(snap.beep_recovery_attempts, MAX_SOFT_RECOVERY_ATTEMPTS);
+    assert_eq!(
+        snap.audio_recovery_attempts, 0,
+        "a Beep-kind ladder must never touch the LTC counter (SD2)"
+    );
+
+    // The exhausting event freezes the beep counter at MAX and publishes
+    // Failed; playback state is untouched (there is none on this fake core,
+    // and the exhausted branch must not stop it).
+    let snap = wait_for_snapshot(&eng.state, "the beep ladder to exhaust into Failed", |s| {
+        matches!(
+            s.beep_stream,
+            gui_engine::state::BeepStreamStatus::Failed(_)
+        )
+    });
+    assert_eq!(
+        snap.beep_recovery_attempts, MAX_SOFT_RECOVERY_ATTEMPTS,
+        "the exhausted branch must freeze the beep counter at MAX"
+    );
+    assert!(!snap.is_playing);
+
+    eng.shutdown();
+}
+
+// ── Two-stream beep-device behaviour (WP1 step 10, injected fakes) ────────
+
+/// Call-recording init seams: the typed proof of which streams a command
+/// (re)opened. `ltc_calls` records (ltc device, resolved beep device) of
+/// every AudioInitFn call; `beep_calls` records every BeepInitFn call.
+#[derive(Clone)]
+struct CountingInits {
+    ltc_calls: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+    beep_calls: Arc<std::sync::Mutex<Vec<String>>>,
+    fail_beep_ids: Vec<String>,
+}
+
+impl CountingInits {
+    fn new(fail_beep_ids: Vec<String>) -> Self {
+        Self {
+            ltc_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            beep_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            fail_beep_ids,
+        }
+    }
+
+    fn ltc_call_count(&self) -> usize {
+        self.ltc_calls.lock().unwrap().len()
+    }
+
+    fn ltc_calls(&self) -> Vec<(String, Option<String>)> {
+        self.ltc_calls.lock().unwrap().clone()
+    }
+
+    fn beep_calls(&self) -> Vec<String> {
+        self.beep_calls.lock().unwrap().clone()
+    }
+
+    fn seams(&self) -> EngineSeams {
+        let ltc_calls = Arc::clone(&self.ltc_calls);
+        let beep_calls = Arc::clone(&self.beep_calls);
+        let fail = self.fail_beep_ids.clone();
+        EngineSeams {
+            ffmpeg_caps: Box::new(fake_probe),
+            init_output: Box::new(move |_core, id, beep, _rate, _buf| {
+                ltc_calls
+                    .lock()
+                    .unwrap()
+                    .push((id.to_string(), beep.map(|s| s.to_string())));
+                Ok(48000)
+            }),
+            init_beep_output: Box::new(move |_core, id, _rate, _buf| {
+                beep_calls.lock().unwrap().push(id.to_string());
+                if fail.iter().any(|f| f == id) {
+                    Err(format!("fake beep open failure for {id}"))
+                } else {
+                    Ok(48000)
+                }
+            }),
+            ..EngineSeams::default()
+        }
+    }
+}
+
+fn spawn_engine_with_inits(inits: &CountingInits) -> TestEngine {
+    init_test_config();
+    let (tx, rx) = mpsc::channel();
+    let state = Arc::new(ArcSwap::new(Arc::new(AppStateSnapshot::initial())));
+    let state_clone = Arc::clone(&state);
+    let (event_tx, event_rx) = mpsc::channel();
+    let seams = inits.seams();
+    let handle = std::thread::Builder::new()
+        .name("gui-engine-beep-switch-test".into())
+        .spawn(move || {
+            engine_main_with_seams(rx, state_clone, false, event_tx, seams);
+        })
+        .expect("failed to spawn engine thread");
+    TestEngine {
+        tx,
+        state,
+        handle,
+        event_rx,
+    }
+}
+
+#[test]
+fn beep_device_switch_in_both_directions_never_reinitialises_ltc() {
+    let inits = CountingInits::new(vec![]);
+    let eng = spawn_engine_with_inits(&inits);
+
+    // Init audio (fake LTC open), then switch the beep to a dedicated device.
+    eng.tx.send(GuiCommand::InitAudio).unwrap();
+    let snap = wait_for_snapshot(&eng.state, "audio to be initialized", |s| {
+        s.audio_initialized
+    });
+    assert_eq!(
+        snap.beep_stream,
+        gui_engine::state::BeepStreamStatus::SharedWithLtc,
+        "default beep rides the LTC stream (SD1)"
+    );
+    let ltc_calls_after_init = inits.ltc_call_count();
+    assert!(ltc_calls_after_init >= 1);
+
+    eng.tx
+        .send(GuiCommand::SetBeepDevice(Some("beep-device".to_string())))
+        .unwrap();
+    wait_for_snapshot(&eng.state, "the beep device to switch to Running", |s| {
+        s.beep_selected_device == Some("beep-device".to_string())
+            && s.beep_stream == gui_engine::state::BeepStreamStatus::Running
+    });
+    assert_eq!(
+        inits.beep_calls(),
+        vec!["beep-device".to_string()],
+        "only the beep unit is opened for a beep switch (SD3)"
+    );
+    assert_eq!(
+        inits.ltc_call_count(),
+        ltc_calls_after_init,
+        "the LTC init call count must never advance on a beep switch (SD3)"
+    );
+
+    // Switch back to shared.
+    eng.tx.send(GuiCommand::SetBeepDevice(None)).unwrap();
+    let snap = wait_for_snapshot(&eng.state, "the beep to flip back to shared", |s| {
+        s.beep_selected_device.is_none()
+            && s.beep_stream == gui_engine::state::BeepStreamStatus::SharedWithLtc
+    });
+    assert_eq!(
+        inits.beep_calls(),
+        vec!["beep-device".to_string()],
+        "shared-direction switch opens no stream (dedicated unit is closed)"
+    );
+    assert_eq!(
+        inits.ltc_call_count(),
+        ltc_calls_after_init,
+        "the LTC stream is never re-initialised in either direction (SD3)"
+    );
+    assert!(
+        !snap.is_playing,
+        "playback state is untouched by beep switches"
+    );
+
+    eng.shutdown();
+}
+
+#[test]
+fn set_beep_device_to_rejected_device_publishes_failed_and_survives() {
+    let inits = CountingInits::new(vec!["bad-beep".to_string()]);
+    let eng = spawn_engine_with_inits(&inits);
+
+    eng.tx.send(GuiCommand::InitAudio).unwrap();
+    wait_for_snapshot(&eng.state, "audio to be initialized", |s| {
+        s.audio_initialized
+    });
+
+    eng.tx
+        .send(GuiCommand::SetBeepDevice(Some("bad-beep".to_string())))
+        .unwrap();
+    let snap = wait_for_snapshot(&eng.state, "the failed beep status to publish", |s| {
+        matches!(
+            s.beep_stream,
+            gui_engine::state::BeepStreamStatus::Failed(_)
+        )
+    });
+    assert!(
+        snap.audio_initialized,
+        "SD4: the LTC stream must survive a failed beep open"
+    );
+    assert_eq!(
+        inits.beep_calls(),
+        vec!["bad-beep".to_string()],
+        "exactly one beep attempt — no second attempt, and never the LTC device id"
+    );
+    assert!(
+        !inits
+            .ltc_calls()
+            .iter()
+            .any(|(_, beep)| beep.as_deref() == Some("bad-beep") || beep.is_some()),
+        "no LTC init call ever carried a beep target (no silent fallback, SD4)"
+    );
+
+    eng.shutdown();
+}
+
 // ── Two-stage ffmpeg caps probe (Phase 3) ────────────────────────────────
 
 /// Caps fixture listing one VAAPI encoder next to software fallbacks. The

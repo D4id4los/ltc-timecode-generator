@@ -891,6 +891,10 @@ fn cmd_set_beep_device(
                     id, e
                 ),
             });
+            // Revert the selection and the routing, but keep Failed
+            // published: the last thing the user did (the switch) failed,
+            // and the persistent note under the beep picker must show it
+            // until they act again (SD4; step-10 regression test).
             els.current.beep_selected_device = els.previous_beep_device.take();
             let prev = els.current.beep_selected_device.clone();
             let prev_dedicated = match &prev {
@@ -901,11 +905,9 @@ fn cmd_set_beep_device(
                 let prev = prev.unwrap_or_default();
                 if (els.init_beep_output)(core, &prev, sample_rate, BUFFER_SIZE).is_ok() {
                     els.last_beep_device_id = Some(prev);
-                    els.current.beep_stream = BeepStreamStatus::Running;
                 }
             } else {
                 core.close_beep_stream();
-                els.current.beep_stream = BeepStreamStatus::SharedWithLtc;
                 els.last_beep_device_id = None;
             }
             els.current
@@ -7006,11 +7008,13 @@ mod tests {
             Some("beep1".to_string()),
             "a failed beep switch reverts to the previous selection"
         );
-        // The previous dedicated device re-opened successfully, so the final
-        // published state is Running again; the failure itself was published
-        // as a Failed status write plus exactly one notification event (see
-        // set_beep_device_failure_emits_one_notification_per_failure).
-        assert_eq!(els.current.beep_stream, BeepStreamStatus::Running);
+        // Failed stays published after a failed switch even though the
+        // reverted selection re-opened: the last user action failed and the
+        // persistent note must show it until they act again (SD4).
+        assert!(
+            matches!(els.current.beep_stream, BeepStreamStatus::Failed(_)),
+            "the failed switch must publish Failed (SD4)"
+        );
         assert_eq!(
             log.beep_calls(),
             vec!["beepX".to_string(), "beep1".to_string()],
