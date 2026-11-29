@@ -6613,6 +6613,44 @@ mod tests {
     }
 
     #[test]
+    fn seed_decode_state_from_probes_seeds_absolute_stream_index() {
+        let mut state = AppStateSnapshot::initial();
+        // Container layout video=0, audio=1, audio=2 — the typical camera
+        // clip. The first *audio* stream is at absolute index 1, so seeding
+        // the audio-stream position (0) instead of its absolute index would
+        // make the seeded LTC pair out of range for the guard.
+        let probe = crate::ffprobe::VideoAudioProbe {
+            total_audio_channels: 4,
+            streams: vec![
+                AudioStreamInfo {
+                    stream_index: 1,
+                    channels: 2,
+                    codec_name: "pcm_s16le".into(),
+                    sample_rate: 48000,
+                },
+                AudioStreamInfo {
+                    stream_index: 2,
+                    channels: 2,
+                    codec_name: "pcm_s16le".into(),
+                    sample_rate: 48000,
+                },
+            ],
+            is_video_file: true,
+        };
+
+        seed_decode_state_from_probes(&mut state, &[Ok(probe)]);
+
+        assert_eq!(
+            state.decode.selected_stream, 1,
+            "the seeded stream must be the first audio stream's absolute \
+             ffprobe stream index, not the audio-stream position"
+        );
+        assert_eq!(state.decode.selected_channel, 0);
+        assert!(state.decode.probe.is_some());
+        assert!(state.decode.error.is_none());
+    }
+
+    #[test]
     fn seed_decode_state_from_probes_all_errors_surface_first_error() {
         let mut state = AppStateSnapshot::initial();
         seed_decode_state_from_probes(
