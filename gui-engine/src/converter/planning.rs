@@ -753,12 +753,9 @@ pub fn ltc_source_guard(input: LtcSourceGuardInput<'_>) -> Option<LtcSourceIssue
     {
         return None;
     }
-    let Some(pair) = input.settings.ltc_video_source else {
-        return None;
-    };
+    let pair = input.settings.ltc_video_source?;
 
-    let probed: Vec<&VideoAudioProbe> =
-        input.selected_probes.iter().flatten().collect();
+    let probed: Vec<&VideoAudioProbe> = input.selected_probes.iter().flatten().collect();
 
     // Severity 1 — the pair must be in range for every probed selected clip.
     let pair_in_range = |p: &VideoAudioProbe| {
@@ -782,7 +779,10 @@ pub fn ltc_source_guard(input: LtcSourceGuardInput<'_>) -> Option<LtcSourceIssue
     // the warning only applies while the selected clips still share its
     // layout (otherwise a blocker above already fired).
     if let Some(src) = input.deselected_decode_source_probe {
-        if probed.iter().all(|p| stream_layout(p) == stream_layout(src)) {
+        if probed
+            .iter()
+            .all(|p| stream_layout(p) == stream_layout(src))
+        {
             return Some(LtcSourceIssue::DecodeSourceDeselected);
         }
     }

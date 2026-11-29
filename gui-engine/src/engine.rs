@@ -2492,11 +2492,7 @@ fn seed_decode_state_from_probes(
         // — the semantics the decode UI and `ltc_video_source` both use —
         // not the position 0, which is out of range whenever the audio
         // stream is not stream 0 in the container.
-        state.decode.selected_stream = probe
-            .streams
-            .first()
-            .map(|s| s.stream_index)
-            .unwrap_or(0);
+        state.decode.selected_stream = probe.streams.first().map(|s| s.stream_index).unwrap_or(0);
         state.decode.selected_channel = 0;
         state.decode.error = None;
     } else {
@@ -3257,11 +3253,7 @@ fn evaluate_ltc_source_guard(
         .collect();
     // The decode-source clip is the first successfully probed clip of the
     // full group (`seed_decode_state_from_probes` picks the same one).
-    let decode_source_idx = state
-        .converter
-        .probes
-        .iter()
-        .position(|p| p.is_some());
+    let decode_source_idx = state.converter.probes.iter().position(|p| p.is_some());
     let deselected_source = decode_source_idx
         .filter(|i| !sel_idx.contains(i))
         .and_then(|i| state.converter.probes[i].as_ref());

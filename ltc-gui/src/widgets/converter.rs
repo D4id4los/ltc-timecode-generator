@@ -9,8 +9,8 @@ use gui_engine::converter::{
     conversion_sanity_check_metadata_only, conversion_sanity_check_metadata_only_pure,
     conversion_sanity_check_pure, evaluate_readiness, format_blockers, preview_output_files,
     start_timecode_from_ltc, supported_audio_encoders, supported_containers, ChannelMap,
-    ConversionCheckError, ConversionPipeline, ConverterSettings, LtcSourceIssue, OutputKind,
-    ReadinessInput, RecordingType, SanityCheckInput,
+    ConversionCheckError, ConversionPipeline, ConverterSettings, OutputKind, ReadinessInput,
+    RecordingType, SanityCheckInput,
 };
 use gui_engine::duration::{format_duration_secs, group_duration_secs};
 use gui_engine::file_pattern::{group_display_key, MatchedGroup};
@@ -3049,14 +3049,13 @@ fn render_set_start_row(
 /// files" (the default representation), an entry lists the selected
 /// paths — deselected files are excluded, mirroring
 /// `assemble_converter_settings`' `input_files` subset.
-fn files_for_selection(files: &[PathBuf], selection: Option<&std::collections::BTreeSet<PathBuf>>) -> Vec<PathBuf> {
+fn files_for_selection(
+    files: &[PathBuf],
+    selection: Option<&std::collections::BTreeSet<PathBuf>>,
+) -> Vec<PathBuf> {
     match selection {
         None => files.to_vec(),
-        Some(sel) => files
-            .iter()
-            .filter(|f| sel.contains(*f))
-            .cloned()
-            .collect(),
+        Some(sel) => files.iter().filter(|f| sel.contains(*f)).cloned().collect(),
     }
 }
 
