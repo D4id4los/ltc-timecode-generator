@@ -679,13 +679,15 @@ fn cmd_start_ltc(core: &AudioCore, els: &mut EngineLoopState, event_tx: &Sender<
 
 fn cmd_clap(core: &AudioCore, els: &mut EngineLoopState) {
     let state = &mut els.current;
-    let _ = core.play_beep(
-        state.sample_rate,
+    // Beep synthesis now runs at the beep output's own actual rate (F4) —
+    // the requested sample_rate parameter is gone from AudioCore::play_beep.
+    let beep_result = core.play_beep(
         state.beep_frequency,
         state.beep_duration,
         state.beep_volume,
         state.beep_channel,
     );
+    let _ = beep_result;
     // Clap animation is GUI-local: only the monotonic trigger counter and
     // the clap log/take/status move here.
     state.clapper.clap_seq = state.clapper.clap_seq.wrapping_add(1);

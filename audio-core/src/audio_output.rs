@@ -40,13 +40,94 @@ struct LtcStreamState {
 
 struct AudioOutputState {
     ltc_producer: Arc<Mutex<HeapProd<f32>>>,
-    stream: cpal::Stream,
-    beep_producer: Arc<Mutex<HeapProd<f32>>>,
+    ltc_unit: StreamUnit,
     ltc: Arc<Mutex<LtcStreamState>>,
+    /// The shared beep ring's producer. Its consumer is **always** attached
+    /// to the LTC stream's callback in every mode (F2); in dedicated mode
+    /// the ring simply stays empty so the consumer pops zeros.
+    ltc_beep_producer: Arc<Mutex<HeapProd<f32>>>,
+    /// Where `play_beep` routes (F2). `Shared` = the shared ring above,
+    /// `Dedicated` = the beep unit's own ring, `Unavailable` = the dedicated
+    /// open failed and no fallback is allowed (SD4).
+    beep: BeepOutput,
+}
+
+/// One open output stream plus the shared flags/counters its callback and
+/// the scheduler/watchdog code read.
+pub(crate) struct StreamUnit {
+    stream: Box<dyn OutputStream + Send>,
     streaming: Arc<AtomicBool>,
     underrun_count: Arc<AtomicU64>,
     callback_counter: Arc<AtomicU64>,
     playing: Arc<AtomicBool>,
+    /// The rate the device actually opened at (beep synthesis uses this, F4).
+    actual_rate: u32,
+    /// Sample-format display name of the opened stream ("" in fakes).
+    format_name: String,
+}
+
+impl StreamUnit {
+    fn play(&self) -> Result<(), String> {
+        self.stream.play()
+    }
+}
+
+/// Playable stream handle, abstracted so device-free tests can inject fakes
+/// (a `cpal::Stream` cannot be constructed without a device).
+trait OutputStream: Send {
+    fn play(&self) -> Result<(), String>;
+}
+
+struct CpalStream(cpal::Stream);
+
+impl OutputStream for CpalStream {
+    fn play(&self) -> Result<(), String> {
+        self.0
+            .play()
+            .map_err(|e| format!("Failed to play audio output stream: {}", e))
+    }
+}
+
+/// Beep output routing inside [`AudioOutputState`] (F2).
+enum BeepOutput {
+    /// Beep rides the LTC stream's shared ring (SD1 default; today's
+    /// behaviour byte-for-byte).
+    Shared,
+    /// Dedicated beep stream with its own ring.
+    Dedicated(BeepUnit),
+    /// Dedicated open failed; clap has no beep (SD4 — no silent fallback).
+    Unavailable(String),
+}
+
+struct BeepUnit {
+    unit: StreamUnit,
+    producer: Arc<Mutex<HeapProd<f32>>>,
+}
+
+/// Typed state the engine reads after init (SD4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BeepOutputState {
+    /// Beep rides the LTC stream.
+    SharedWithLtc,
+    /// Dedicated beep stream open, running at the device's actual rate.
+    Dedicated { actual_rate: u32 },
+    /// Dedicated open failed; carries the stored open error (display-bound
+    /// string per the error-handling policy R3).
+    Unavailable(String),
+}
+
+/// Pure routing decision for `play_beep`/`init_outputs` (F2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BeepRoute {
+    Shared,
+    Dedicated,
+}
+
+fn beep_route(beep_device: Option<&str>, ltc_device: &str) -> BeepRoute {
+    match beep_device {
+        Some(id) if !id.is_empty() && id != ltc_device => BeepRoute::Dedicated,
+        _ => BeepRoute::Shared,
+    }
 }
 
 /// Tauri-free, Send+Sync audio core. Held by each Tauri frontend crate as
@@ -88,43 +169,42 @@ impl AudioCore {
         sample_rate: u32,
         buffer_size: u32,
     ) -> Result<u32, String> {
-        let host = cpal::default_host();
-        let device = if device_id.is_empty() || device_id == "default" {
-            host.default_output_device()
-                .ok_or_else(|| "No default output device available".to_string())?
-        } else {
-            host.output_devices()
-                .map_err(|e| format!("Failed to enumerate devices: {}", e))?
-                .find(|d| d.to_string() == device_id)
-                .ok_or_else(|| format!("Output device '{}' not found", device_id))?
-        };
+        self.init_outputs(device_id, None, sample_rate, buffer_size)
+    }
 
-        let configs: Vec<cpal::SupportedStreamConfigRange> = device
-            .supported_output_configs()
-            .map(|c| c.collect())
-            .unwrap_or_default();
+    /// Open one or two output streams: the LTC stream always, plus a
+    /// dedicated beep stream when `beep_device` is `Some(id)` distinct from
+    /// `ltc_device` (F2). Returns the LTC stream's actual rate. A dedicated
+    /// beep-open failure never fails the call — the LTC unit stays up and
+    /// `beep_status()` reports `Unavailable` (SD4, no fallback).
+    pub fn init_outputs(
+        &self,
+        ltc_device: &str,
+        beep_device: Option<&str>,
+        sample_rate: u32,
+        buffer_size: u32,
+    ) -> Result<u32, String> {
+        self.init_outputs_with(ltc_device, beep_device, sample_rate, buffer_size, &CpalUnitBuilder)
+    }
 
-        let buf_size = choose_buffer_size(buffer_size);
-
-        let (stream_config, sample_format) =
-            select_best_config(&configs, 2, sample_rate, buf_size)?;
-
-        let fmt_name = sample_format_name(sample_format);
-
-        info!(
-            "Audio output initialized: device={}, channels={}, sample_rate={}, buffer_size={:?}, format={}",
-            device,
-            stream_config.channels,
-            stream_config.sample_rate,
-            buf_size,
-            fmt_name,
-        );
-
+    /// Builder-injected variant of [`AudioCore::init_outputs`] (device-free
+    /// tests inject a fake [`UnitBuilder`]).
+    fn init_outputs_with(
+        &self,
+        ltc_device: &str,
+        beep_device: Option<&str>,
+        sample_rate: u32,
+        buffer_size: u32,
+        builder: &dyn UnitBuilder,
+    ) -> Result<u32, String> {
         let ltc_rb = HeapRb::<f32>::new(LTC_RING_CAPACITY);
         let (ltc_producer, ltc_consumer) = ltc_rb.split();
 
+        // The shared beep ring is allocated in every mode; its consumer is
+        // permanently attached to the LTC stream's callback (F2). In
+        // dedicated mode nothing pushes into it and the consumer pops zeros.
         let beep_rb = HeapRb::<f32>::new(BEEP_RING_CAPACITY);
-        let (beep_producer, beep_consumer) = beep_rb.split();
+        let (ltc_beep_producer, ltc_beep_consumer) = beep_rb.split();
 
         let ltc = Arc::new(Mutex::new(LtcStreamState {
             running: false,
@@ -138,7 +218,7 @@ impl AudioCore {
             drop_frame: false,
             ltc_channel: ChannelSel::Both,
             ltc_volume: 0.25,
-            sample_rate: stream_config.sample_rate,
+            sample_rate,
             last_level: (1.0, 1.0),
             frame_duration: Duration::from_millis(40),
             next_frame_time: Instant::now(),
@@ -149,42 +229,60 @@ impl AudioCore {
             samples_accumulator: 0.0,
         }));
 
-        let streaming = Arc::new(AtomicBool::new(false));
-        let underrun_count = Arc::new(AtomicU64::new(0));
-        let callback_counter = Arc::new(AtomicU64::new(0));
-
-        let last_err_log = Arc::new(Mutex::new(Instant::now()));
-        let events_for_err = self.events.clone();
-        let err_handler = move |err: cpal::Error| {
-            let now = Instant::now();
-            let mut last = last_err_log.lock().unwrap_or_else(|e| e.into_inner());
-            if now.duration_since(*last) > Duration::from_secs(1) {
-                error!("Audio output stream error: {}", err);
-                if let Ok(mut ev) = events_for_err.lock() {
-                    ev.push(AudioEvent::StreamError {
-                    kind: AudioStreamKind::Ltc,
-                    message: err.to_string(),
-                });
-                }
-                *last = now;
-            }
-        };
-
-        let stream = build_stream_for_format(
-            &device,
-            &stream_config,
-            sample_format,
-            ltc_consumer,
-            beep_consumer,
-            StreamContext {
-                streaming: streaming.clone(),
-                underrun_count: underrun_count.clone(),
-                callback_counter: callback_counter.clone(),
-                err_handler: Box::new(err_handler),
+        let ltc_unit = builder.open_unit(OpenUnitRequest {
+            device_id: ltc_device.to_string(),
+            sample_rate,
+            buffer_size,
+            kind: AudioStreamKind::Ltc,
+            role: StreamRole::Both {
+                ltc_consumer,
+                beep_consumer: ltc_beep_consumer,
             },
-        )?;
+            events: self.events.clone(),
+        })?;
+        let ltc_actual_rate = ltc_unit.actual_rate;
+        let fmt_name = ltc_unit.format_name.clone();
+        {
+            let mut ltc_state = ltc.lock().map_err(|e| format!("LTC state lock error: {}", e))?;
+            ltc_state.sample_rate = ltc_actual_rate;
+        }
 
-        let playing = Arc::new(AtomicBool::new(false));
+        let (beep, _fallback_rate) = if beep_route(beep_device, ltc_device) == BeepRoute::Dedicated {
+            let beep_device_id = beep_device.unwrap_or_default();
+            let beep_rb = HeapRb::<f32>::new(BEEP_RING_CAPACITY);
+            let (beep_producer, beep_consumer) = beep_rb.split();
+            match builder.open_unit(OpenUnitRequest {
+                device_id: beep_device_id.to_string(),
+                sample_rate,
+                buffer_size,
+                kind: AudioStreamKind::Beep,
+                role: StreamRole::BeepOnly {
+                    beep_consumer,
+                },
+                events: self.events.clone(),
+            }) {
+                Ok(unit) => {
+                    let rate = unit.actual_rate;
+                    (
+                        BeepOutput::Dedicated(BeepUnit {
+                            unit,
+                            producer: Arc::new(Mutex::new(beep_producer)),
+                        }),
+                        rate,
+                    )
+                }
+                Err(e) => {
+                    // SD4: keep the LTC unit, store the error, no fallback.
+                    warn!(
+                        "Dedicated beep stream failed to open on '{}': {} (clap has no beep; no fallback)",
+                        beep_device_id, e
+                    );
+                    (BeepOutput::Unavailable(e), ltc_unit.actual_rate)
+                }
+            }
+        } else {
+            (BeepOutput::Shared, ltc_unit.actual_rate)
+        };
 
         let mut audio = self
             .audio
@@ -192,23 +290,99 @@ impl AudioCore {
             .map_err(|e| format!("State lock error: {}", e))?;
         *audio = Some(AudioOutputState {
             ltc_producer: Arc::new(Mutex::new(ltc_producer)),
-            stream,
-            beep_producer: Arc::new(Mutex::new(beep_producer)),
+            ltc_unit,
             ltc,
-            streaming,
-            underrun_count,
-            callback_counter,
-            playing,
+            ltc_beep_producer: Arc::new(Mutex::new(ltc_beep_producer)),
+            beep,
         });
 
-        let mut fmt = self
-            .sample_format_name
-            .lock()
-            .map_err(|e| format!("Sample format lock error: {}", e))?;
-        *fmt = fmt_name.to_string();
+        if let Ok(mut fmt) = self.sample_format_name.lock() {
+            *fmt = fmt_name;
+        }
 
-        let actual_rate = stream_config.sample_rate;
-        Ok(actual_rate)
+        Ok(ltc_actual_rate)
+    }
+
+    /// Typed beep-output state (SD4). `Unavailable` carries the stored
+    /// open error; no audio at all reports shared (the engine gates on its
+    /// own `audio_initialized` before consulting this).
+    pub fn beep_status(&self) -> BeepOutputState {
+        let audio = self.audio.lock().ok();
+        match audio.as_deref().and_then(|a| a.as_ref()) {
+            None => BeepOutputState::SharedWithLtc,
+            Some(out) => match &out.beep {
+                BeepOutput::Shared => BeepOutputState::SharedWithLtc,
+                BeepOutput::Dedicated(u) => BeepOutputState::Dedicated {
+                    actual_rate: u.unit.actual_rate,
+                },
+                BeepOutput::Unavailable(e) => BeepOutputState::Unavailable(e.clone()),
+            },
+        }
+    }
+
+    /// Open/replace the dedicated beep unit (shared→dedicated and
+    /// dedicated→dedicated switches; beep recovery). Never touches the LTC
+    /// unit (SD3/F2).
+    pub fn init_beep_stream(
+        &self,
+        device_id: &str,
+        sample_rate: u32,
+        buffer_size: u32,
+    ) -> Result<u32, String> {
+        self.init_beep_stream_with(device_id, sample_rate, buffer_size, &CpalUnitBuilder)
+    }
+
+    fn init_beep_stream_with(
+        &self,
+        device_id: &str,
+        sample_rate: u32,
+        buffer_size: u32,
+        builder: &dyn UnitBuilder,
+    ) -> Result<u32, String> {
+        let beep_rb = HeapRb::<f32>::new(BEEP_RING_CAPACITY);
+        let (beep_producer, beep_consumer) = beep_rb.split();
+        let unit = builder.open_unit(OpenUnitRequest {
+            device_id: device_id.to_string(),
+            sample_rate,
+            buffer_size,
+            kind: AudioStreamKind::Beep,
+            role: StreamRole::BeepOnly { beep_consumer },
+            events: self.events.clone(),
+        })?;
+        let rate = unit.actual_rate;
+        let mut audio = self
+            .audio
+            .lock()
+            .map_err(|e| format!("State lock error: {}", e))?;
+        if let Some(out) = audio.as_mut() {
+            // Replacing an existing dedicated unit drops its stream
+            // (truncating an in-flight beep tail — accepted F2 semantics).
+            out.beep = BeepOutput::Dedicated(BeepUnit {
+                unit,
+                producer: Arc::new(Mutex::new(beep_producer)),
+            });
+        }
+        Ok(rate)
+    }
+
+    /// Drop the dedicated beep unit and route the beep back into the shared
+    /// ring (dedicated→shared switch; teardown before beep recovery). The
+    /// LTC stream keeps running and playing (SD3/F2). An in-flight beep in
+    /// the dedicated ring is truncated with the stream (F2 semantics).
+    pub fn close_beep_stream(&self) {
+        let mut audio = match self.audio.lock() {
+            Ok(a) => a,
+            Err(e) => {
+                warn!("close_beep_stream: audio mutex poisoned: {}", e);
+                return;
+            }
+        };
+        if let Some(out) = audio.as_mut() {
+            if matches!(out.beep, BeepOutput::Dedicated(_)) {
+                out.beep = BeepOutput::Shared;
+                info!("Dedicated beep stream closed — beep routed back to the LTC stream");
+            }
+        }
     }
 
     pub fn start_ltc(
@@ -319,21 +493,18 @@ impl AudioCore {
         ltc.last_level = prefill_level;
 
         // Start playback after prefill so the ring buffer is not empty
-        if !output.playing.load(Ordering::Relaxed) {
-            output
-                .stream
-                .play()
-                .map_err(|e| format!("Failed to play audio output stream: {}", e))?;
-            output.playing.store(true, Ordering::Relaxed);
+        if !output.ltc_unit.playing.load(Ordering::Relaxed) {
+            output.ltc_unit.play()?;
+            output.ltc_unit.playing.store(true, Ordering::Relaxed);
         }
 
-        output.streaming.store(true, Ordering::Relaxed);
+        output.ltc_unit.streaming.store(true, Ordering::Relaxed);
 
         let stop_signal = ltc.stop_signal.clone();
         let ltc_producer = output.ltc_producer.clone();
         let ltc_clone = output.ltc.clone();
-        let underrun_count = output.underrun_count.clone();
-        let callback_counter = output.callback_counter.clone();
+        let underrun_count = output.ltc_unit.underrun_count.clone();
+        let callback_counter = output.ltc_unit.callback_counter.clone();
         let events_for_scheduler = self.events.clone();
 
         let handle = std::thread::Builder::new()
@@ -384,7 +555,7 @@ impl AudioCore {
             .lock()
             .map_err(|e| format!("State lock error: {}", e))?;
         if let Some(ref output) = *audio {
-            output.streaming.store(false, Ordering::Relaxed);
+            output.ltc_unit.streaming.store(false, Ordering::Relaxed);
             let mut ltc = output
                 .ltc
                 .lock()
@@ -458,7 +629,6 @@ impl AudioCore {
 
     pub fn play_beep(
         &self,
-        sample_rate: u32,
         frequency: f32,
         duration: f32,
         volume: f32,
@@ -468,33 +638,51 @@ impl AudioCore {
             .audio
             .lock()
             .map_err(|e| format!("State lock error: {}", e))?;
-        if let Some(ref output) = *audio {
-            let samples = ltc_encoder::generate_beep_samples(
-                sample_rate,
-                frequency,
-                duration,
-                volume,
-                channel,
+        // Route per F2: shared → the LTC stream's shared ring (today's
+        // behaviour byte-for-byte), dedicated → the beep unit's own ring at
+        // its own actual rate (F4), unavailable/absent audio → Err (SD4:
+        // no silent fallback into the LTC ring).
+        let (producer, unit): (
+            &Arc<Mutex<HeapProd<f32>>>,
+            &StreamUnit,
+        ) = match audio.as_ref() {
+            Some(out) => match &out.beep {
+                BeepOutput::Shared => (&out.ltc_beep_producer, &out.ltc_unit),
+                BeepOutput::Dedicated(b) => (&b.producer, &b.unit),
+                BeepOutput::Unavailable(_) => {
+                    return Err("beep output not available (dedicated beep device failed to open)"
+                        .to_string())
+                }
+            },
+            None => return Err("beep output not available (audio not initialized)".to_string()),
+        };
+
+        // Synthesise at the beep output's own actual rate (F4): shared ring
+        // uses the LTC stream's actual rate (byte-identical to today), a
+        // dedicated unit its own.
+        let samples = ltc_encoder::generate_beep_samples(
+            unit.actual_rate,
+            frequency,
+            duration,
+            volume,
+            channel,
+        );
+        let mut producer = producer
+            .lock()
+            .map_err(|e| format!("Beep producer lock error: {}", e))?;
+        let pushed = producer.push_slice(&samples);
+        if pushed < samples.len() {
+            warn!(
+                "play_beep: ring buffer full, dropped {} beep samples",
+                samples.len() - pushed
             );
-            let mut producer = output
-                .beep_producer
-                .lock()
-                .map_err(|e| format!("Beep producer lock error: {}", e))?;
-            let pushed = producer.push_slice(&samples);
-            if pushed < samples.len() {
-                warn!(
-                    "play_beep: ring buffer full, dropped {} beep samples",
-                    samples.len() - pushed
-                );
-            }
-            // Ensure playback is active so the beep is audible even without active LTC
-            if !output.playing.load(Ordering::Relaxed) {
-                output
-                    .stream
-                    .play()
-                    .map_err(|e| format!("Failed to start playback for beep: {}", e))?;
-                output.playing.store(true, Ordering::Relaxed);
-            }
+        }
+        drop(producer);
+        // Ensure playback is active so the beep is audible even without
+        // active LTC (self-start, exactly as today).
+        if !unit.playing.load(Ordering::Relaxed) {
+            unit.play().map_err(|e| format!("Failed to start playback for beep: {}", e))?;
+            unit.playing.store(true, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -531,21 +719,25 @@ impl AudioCore {
             .lock()
             .map_err(|e| format!("State lock error: {}", e))?;
         if let Some(output) = audio.take() {
-            output.streaming.store(false, Ordering::Relaxed);
-            output.playing.store(false, Ordering::Relaxed);
-            let mut ltc = output
-                .ltc
-                .lock()
-                .map_err(|e| format!("LTC state lock error: {}", e))?;
-            ltc.running = false;
-            ltc.stop_signal.store(true, Ordering::Relaxed);
-            if let Some(handle) = ltc.scheduler_thread.take() {
-                if let Err(e) = handle.join() {
-                    warn!("LTC scheduler thread panicked on stop_output: {:?}", e);
+            output.ltc_unit.streaming.store(false, Ordering::Relaxed);
+            output.ltc_unit.playing.store(false, Ordering::Relaxed);
+            {
+                let mut ltc = output
+                    .ltc
+                    .lock()
+                    .map_err(|e| format!("LTC state lock error: {}", e))?;
+                ltc.running = false;
+                ltc.stop_signal.store(true, Ordering::Relaxed);
+                if let Some(handle) = ltc.scheduler_thread.take() {
+                    if let Err(e) = handle.join() {
+                        warn!("LTC scheduler thread panicked on stop_output: {:?}", e);
+                    }
                 }
             }
-            drop(output.stream);
-            info!("Audio output stopped and stream dropped");
+            // Dropping AudioOutputState drops both stream units (dedicated
+            // beep included).
+            drop(output);
+            info!("Audio output stopped and stream(s) dropped");
         } else {
             warn!("stop_output: no audio output to stop");
         }
@@ -734,13 +926,145 @@ fn select_best_config(
         .ok_or_else(|| "No supported audio output config found for this device".to_string())
 }
 
+/// Which consumers the stream's callback pops (F2). The shared single
+/// stream sums LTC + beep (`Both` — literally today's callback body); the
+/// dedicated beep stream pops only its own ring (`BeepOnly`).
+pub(crate) enum StreamRole {
+    Both {
+        ltc_consumer: HeapCons<f32>,
+        beep_consumer: HeapCons<f32>,
+    },
+    BeepOnly {
+        beep_consumer: HeapCons<f32>,
+    },
+}
+
+/// One open request for the [`UnitBuilder`] seam.
+pub(crate) struct OpenUnitRequest {
+    pub(crate) device_id: String,
+    pub(crate) sample_rate: u32,
+    pub(crate) buffer_size: u32,
+    /// Which stream kind is being opened (drives the err handler's event
+    /// identity, F1).
+    pub(crate) kind: AudioStreamKind,
+    pub(crate) role: StreamRole,
+    /// The core's shared event queue (callback errors/underruns land here).
+    pub(crate) events: Arc<Mutex<Vec<AudioEvent>>>,
+}
+
+/// Stream-opening seam: production does the cpal device/config dance,
+/// device-free tests return canned [`StreamUnit`]s.
+pub(crate) trait UnitBuilder {
+    fn open_unit(&self, req: OpenUnitRequest) -> Result<StreamUnit, String>;
+}
+
+/// Production builder: resolves the device, selects the best config, and
+/// builds the role-aware cpal stream.
+struct CpalUnitBuilder;
+
+impl UnitBuilder for CpalUnitBuilder {
+    fn open_unit(&self, req: OpenUnitRequest) -> Result<StreamUnit, String> {
+        let OpenUnitRequest {
+            device_id,
+            sample_rate,
+            buffer_size,
+            kind,
+            role,
+            events,
+        } = req;
+
+        let host = cpal::default_host();
+        let device = if device_id.is_empty() || device_id == "default" {
+            host.default_output_device()
+                .ok_or_else(|| "No default output device available".to_string())?
+        } else {
+            host.output_devices()
+                .map_err(|e| format!("Failed to enumerate devices: {}", e))?
+                .find(|d| d.to_string() == device_id)
+                .ok_or_else(|| format!("Output device '{}' not found", device_id))?
+        };
+
+        let configs: Vec<cpal::SupportedStreamConfigRange> = device
+            .supported_output_configs()
+            .map(|c| c.collect())
+            .unwrap_or_default();
+
+        let buf_size = choose_buffer_size(buffer_size);
+
+        let (stream_config, sample_format) =
+            select_best_config(&configs, 2, sample_rate, buf_size)?;
+
+        let fmt_name = sample_format_name(sample_format);
+
+        info!(
+            "Audio output initialized: device={}, channels={}, sample_rate={}, buffer_size={:?}, format={}, kind={:?}",
+            device,
+            stream_config.channels,
+            stream_config.sample_rate,
+            buf_size,
+            fmt_name,
+            kind,
+        );
+
+        let streaming = Arc::new(AtomicBool::new(false));
+        let underrun_count = Arc::new(AtomicU64::new(0));
+        let callback_counter = Arc::new(AtomicU64::new(0));
+
+        let last_err_log = Arc::new(Mutex::new(Instant::now()));
+        let events_for_err = events.clone();
+        let err_handler = move |err: cpal::Error| {
+            let now = Instant::now();
+            let mut last = last_err_log.lock().unwrap_or_else(|e| e.into_inner());
+            if now.duration_since(*last) > Duration::from_secs(1) {
+                error!("Audio output stream error (kind {:?}): {}", kind, err);
+                if let Ok(mut ev) = events_for_err.lock() {
+                    ev.push(AudioEvent::StreamError {
+                        kind,
+                        message: err.to_string(),
+                    });
+                }
+                *last = now;
+            }
+        };
+
+        let ctx = StreamContext {
+            streaming: streaming.clone(),
+            underrun_count: underrun_count.clone(),
+            callback_counter: callback_counter.clone(),
+            kind,
+            events,
+            err_handler: Box::new(err_handler),
+        };
+
+        let stream = build_stream_for_format(
+            &device,
+            &stream_config,
+            sample_format,
+            role,
+            ctx,
+        )?;
+
+        Ok(StreamUnit {
+            stream: Box::new(CpalStream(stream)),
+            streaming,
+            underrun_count,
+            callback_counter,
+            playing: Arc::new(AtomicBool::new(false)),
+            actual_rate: stream_config.sample_rate,
+            format_name: fmt_name.to_string(),
+        })
+    }
+}
+
 /// Everything the audio callback and its bookkeeping need: the shared
-/// flags/counters and the error handler, threaded into both stream builders
-/// as one request.
+/// flags/counters, the stream kind (event identity) and the error handler,
+/// threaded into both stream builders as one request.
 struct StreamContext {
     streaming: Arc<AtomicBool>,
     underrun_count: Arc<AtomicU64>,
     callback_counter: Arc<AtomicU64>,
+    kind: AudioStreamKind,
+    events: Arc<Mutex<Vec<AudioEvent>>>,
     err_handler: Box<dyn Fn(cpal::Error) + Send>,
 }
 
@@ -748,23 +1072,14 @@ fn build_stream_for_format(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     sample_format: cpal::SampleFormat,
-    ltc_consumer: HeapCons<f32>,
-    beep_consumer: HeapCons<f32>,
+    role: StreamRole,
     ctx: StreamContext,
 ) -> Result<cpal::Stream, String> {
     match sample_format {
-        cpal::SampleFormat::F32 => {
-            build_stream_generic::<f32>(device, config, ltc_consumer, beep_consumer, ctx)
-        }
-        cpal::SampleFormat::I16 => {
-            build_stream_generic::<i16>(device, config, ltc_consumer, beep_consumer, ctx)
-        }
-        cpal::SampleFormat::I32 => {
-            build_stream_generic::<i32>(device, config, ltc_consumer, beep_consumer, ctx)
-        }
-        cpal::SampleFormat::U16 => {
-            build_stream_generic::<u16>(device, config, ltc_consumer, beep_consumer, ctx)
-        }
+        cpal::SampleFormat::F32 => build_stream_generic::<f32>(device, config, role, ctx),
+        cpal::SampleFormat::I16 => build_stream_generic::<i16>(device, config, role, ctx),
+        cpal::SampleFormat::I32 => build_stream_generic::<i32>(device, config, role, ctx),
+        cpal::SampleFormat::U16 => build_stream_generic::<u16>(device, config, role, ctx),
         other => Err(format!("Unsupported sample format: {:?}", other)),
     }
 }
@@ -772,8 +1087,7 @@ fn build_stream_for_format(
 fn build_stream_generic<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    mut ltc_consumer: HeapCons<f32>,
-    mut beep_consumer: HeapCons<f32>,
+    role: StreamRole,
     ctx: StreamContext,
 ) -> Result<cpal::Stream, String>
 where
@@ -783,8 +1097,19 @@ where
         streaming,
         underrun_count,
         callback_counter,
+        kind,
+        events,
         err_handler,
     } = ctx;
+    let (ltc_consumer, beep_consumer) = match role {
+        StreamRole::Both {
+            ltc_consumer,
+            beep_consumer,
+        } => (Some(ltc_consumer), Some(beep_consumer)),
+        StreamRole::BeepOnly { beep_consumer } => (None, Some(beep_consumer)),
+    };
+    let mut ltc_consumer = ltc_consumer;
+    let mut beep_consumer = beep_consumer;
     let stream = device
         .build_output_stream::<T, _, _>(
             *config,
@@ -792,21 +1117,41 @@ where
                 callback_counter.fetch_add(1, Ordering::Relaxed);
 
                 let mut underrun_this_block = false;
-                for sample in data.iter_mut() {
-                    let ltc_val = match ltc_consumer.try_pop() {
-                        Some(v) => v,
-                        None => {
-                            underrun_this_block = true;
-                            0.0
+                if let (Some(ltc), Some(beep)) = (&mut ltc_consumer, &mut beep_consumer) {
+                    // The shared single stream: LTC + beep summed
+                    // (byte-for-byte today's shared callback, F2).
+                    for sample in data.iter_mut() {
+                        let ltc_val = match ltc.try_pop() {
+                            Some(v) => v,
+                            None => {
+                                underrun_this_block = true;
+                                0.0
+                            }
+                        };
+                        let beep_val = beep.try_pop().unwrap_or(0.0);
+                        *sample = T::from_sample(ltc_val + beep_val);
+                    }
+                } else if let Some(beep) = &mut beep_consumer {
+                    // Dedicated beep stream: pops only its ring, sums
+                    // nothing (F2). Underruns are counted per unit; the
+                    // event emission is rate-limited (F3).
+                    for sample in data.iter_mut() {
+                        match beep.try_pop() {
+                            Some(v) => *sample = T::from_sample(v),
+                            None => {
+                                underrun_this_block = true;
+                                *sample = T::from_sample(0.0);
+                            }
                         }
-                    };
-                    let beep_val = beep_consumer.try_pop().unwrap_or(0.0);
-                    *sample = T::from_sample(ltc_val + beep_val);
+                    }
                 }
 
                 if underrun_this_block && streaming.load(Ordering::Relaxed) {
                     underrun_count.fetch_add(1, Ordering::Relaxed);
                 }
+                // `kind`/`events` are reserved for the rate-limited beep
+                // underrun event emission (F3, WP1 step 3).
+                let _ = (&kind, &events);
             },
             err_handler,
             None,
@@ -2021,6 +2366,357 @@ mod tests {
     }
 
     // ── AudioEvent types ──────────────────────────────────────────────────
+
+    // ── Two-stream state (WP1 step 2, device-free fakes) ──────────────────
+
+    struct FakeStream {
+        plays: std::sync::atomic::AtomicUsize,
+        alive: Arc<AtomicBool>,
+    }
+    impl Drop for FakeStream {
+        fn drop(&mut self) {
+            self.alive.store(false, Ordering::Relaxed);
+        }
+    }
+    impl OutputStream for FakeStream {
+        fn play(&self) -> Result<(), String> {
+            self.plays.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeBuilder {
+        calls: Arc<Mutex<Vec<(String, AudioStreamKind)>>>,
+        ltc_ok: bool,
+        beep_ok: bool,
+        rate: u32,
+        // Consumers captured from the open requests so tests can drain the
+        // rings exactly like an audio callback would.
+        ltc_consumer: Arc<Mutex<Option<HeapCons<f32>>>>,
+        shared_beep_consumer: Arc<Mutex<Option<HeapCons<f32>>>>,
+        dedicated_beep_consumer: Arc<Mutex<Option<HeapCons<f32>>>>,
+        ltc_alive: Arc<AtomicBool>,
+        beep_alive: Arc<AtomicBool>,
+    }
+
+    impl Default for FakeBuilder {
+        fn default() -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                ltc_ok: true,
+                beep_ok: true,
+                rate: 8000,
+                ltc_consumer: Arc::new(Mutex::new(None)),
+                shared_beep_consumer: Arc::new(Mutex::new(None)),
+                dedicated_beep_consumer: Arc::new(Mutex::new(None)),
+                ltc_alive: Arc::new(AtomicBool::new(true)),
+                beep_alive: Arc::new(AtomicBool::new(true)),
+            }
+        }
+    }
+
+    impl FakeBuilder {
+        fn with_failure(ltc_ok: bool, beep_ok: bool) -> Self {
+            Self {
+                ltc_ok,
+                beep_ok,
+                ..Self::default()
+            }
+        }
+
+        fn call_log(&self) -> Vec<(String, AudioStreamKind)> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn drain_shared_beep(&self) -> Vec<f32> {
+            let mut cons = self.shared_beep_consumer.lock().unwrap();
+            let mut out = Vec::new();
+            while let Some(v) = cons.as_mut().unwrap().try_pop() {
+                out.push(v);
+            }
+            out
+        }
+
+        fn drain_dedicated_beep(&self) -> Vec<f32> {
+            let mut cons = self.dedicated_beep_consumer.lock().unwrap();
+            let mut out = Vec::new();
+            while let Some(v) = cons.as_mut().unwrap().try_pop() {
+                out.push(v);
+            }
+            out
+        }
+    }
+
+    impl UnitBuilder for FakeBuilder {
+        fn open_unit(&self, req: OpenUnitRequest) -> Result<StreamUnit, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((req.device_id.clone(), req.kind));
+            match req.role {
+                StreamRole::Both {
+                    ltc_consumer,
+                    beep_consumer,
+                } => {
+                    *self.ltc_consumer.lock().unwrap() = Some(ltc_consumer);
+                    *self.shared_beep_consumer.lock().unwrap() = Some(beep_consumer);
+                }
+                StreamRole::BeepOnly { beep_consumer } => {
+                    *self.dedicated_beep_consumer.lock().unwrap() = Some(beep_consumer);
+                }
+            }
+            let ok = match req.kind {
+                AudioStreamKind::Ltc => self.ltc_ok,
+                AudioStreamKind::Beep => self.beep_ok,
+            };
+            if !ok {
+                return Err(format!("fake open failed for {}", req.device_id));
+            }
+            let alive = match req.kind {
+                AudioStreamKind::Ltc => self.ltc_alive.clone(),
+                AudioStreamKind::Beep => self.beep_alive.clone(),
+            };
+            Ok(StreamUnit {
+                stream: Box::new(FakeStream {
+                    plays: std::sync::atomic::AtomicUsize::new(0),
+                    alive,
+                }),
+                streaming: Arc::new(AtomicBool::new(false)),
+                underrun_count: Arc::new(AtomicU64::new(0)),
+                callback_counter: Arc::new(AtomicU64::new(0)),
+                playing: Arc::new(AtomicBool::new(false)),
+                actual_rate: self.rate,
+                format_name: String::new(),
+            })
+        }
+    }
+
+    fn beep_samples_len(rate: u32, duration: f32) -> usize {
+        (rate as f32 * duration) as usize * 2
+    }
+
+    #[test]
+    fn test_beep_route_table() {
+        assert_eq!(beep_route(None, "dev"), BeepRoute::Shared);
+        assert_eq!(beep_route(Some("dev"), "dev"), BeepRoute::Shared);
+        assert_eq!(beep_route(Some("other"), "dev"), BeepRoute::Dedicated);
+        // An empty beep id is "unspecified", not a second open of the LTC
+        // device: resolving "" would hit the default device (likely the same
+        // PCM), so it routes shared.
+        assert_eq!(beep_route(Some(""), "dev"), BeepRoute::Shared);
+    }
+
+    #[test]
+    fn test_init_outputs_ltc_failure_fails_whole_init_and_never_opens_beep() {
+        let fb = FakeBuilder::with_failure(false, true);
+        let core = AudioCore::new();
+        let res = core.init_outputs_with("ltc", Some("beep"), 48000, 0, &fb);
+        assert!(res.is_err(), "LTC failure must fail the whole init");
+        let calls = fb.call_log();
+        assert_eq!(
+            calls,
+            vec![("ltc".to_string(), AudioStreamKind::Ltc)],
+            "beep must never be attempted after an LTC failure"
+        );
+    }
+
+    #[test]
+    fn test_init_outputs_no_beep_device_is_shared() {
+        let fb = FakeBuilder::default();
+        let core = AudioCore::new();
+        let rate = core.init_outputs_with("ltc", None, 48000, 0, &fb).unwrap();
+        assert_eq!(rate, 8000, "returned rate is the LTC unit's actual rate");
+        assert_eq!(core.beep_status(), BeepOutputState::SharedWithLtc);
+        assert_eq!(fb.call_log().len(), 1, "exactly one stream opened");
+    }
+
+    #[test]
+    fn test_init_outputs_dedicated_beep_ok_opens_second_stream() {
+        let fb = FakeBuilder::default();
+        let core = AudioCore::new();
+        core
+            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+            .unwrap();
+        assert_eq!(
+            core.beep_status(),
+            BeepOutputState::Dedicated {
+                actual_rate: 8000
+            }
+        );
+        let calls = fb.call_log();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], ("ltc".to_string(), AudioStreamKind::Ltc));
+        assert_eq!(calls[1], ("beep".to_string(), AudioStreamKind::Beep));
+    }
+
+    #[test]
+    fn test_init_outputs_beep_failure_keeps_ltc_and_never_falls_back() {
+        let fb = FakeBuilder::with_failure(true, false);
+        let core = AudioCore::new();
+        let rate = core
+            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+            .expect("beep failure must NOT fail the init (SD4: LTC is kept)");
+        assert_eq!(rate, 8000, "the LTC unit's rate is returned");
+        match core.beep_status() {
+            BeepOutputState::Unavailable(_) => {}
+            other => panic!("expected Unavailable, got {:?}", other),
+        }
+        let calls = fb.call_log();
+        assert_eq!(
+            calls.len(),
+            2,
+            "no third open: the LTC device id must never be retried as a beep fallback"
+        );
+        assert_eq!(calls[1], ("beep".to_string(), AudioStreamKind::Beep));
+        assert!(
+            !calls.iter().any(|(id, kind)| *kind == AudioStreamKind::Beep && id == "ltc"),
+            "SD4: the LTC device id is never attempted as a beep target"
+        );
+    }
+
+    #[test]
+    fn test_init_outputs_beep_id_equal_to_ltc_id_is_shared_single_stream() {
+        let fb = FakeBuilder::default();
+        let core = AudioCore::new();
+        core
+            .init_outputs_with("ltc", Some("ltc"), 48000, 0, &fb)
+            .unwrap();
+        assert_eq!(core.beep_status(), BeepOutputState::SharedWithLtc);
+        assert_eq!(
+            fb.call_log().len(),
+            1,
+            "same device = one shared stream (SD1)"
+        );
+    }
+
+    #[test]
+    fn test_play_beep_dedicated_uses_unit_actual_rate_and_self_starts() {
+        let fb = FakeBuilder::default();
+        let core = AudioCore::new();
+        core
+            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+            .unwrap();
+        core
+            .play_beep(1000.0, 0.01, 1.0, ChannelSel::Both)
+            .expect("dedicated beep must play");
+        let drained = fb.drain_dedicated_beep();
+        assert_eq!(
+            drained.len(),
+            beep_samples_len(8000, 0.01),
+            "samples must be synthesised at the dedicated unit's actual rate (8000), not the requested 48000"
+        );
+        assert!(drained.iter().any(|&v| v != 0.0), "beep must be non-silent");
+    }
+
+    #[test]
+    fn test_play_beep_shared_pushes_into_shared_ring() {
+        let fb = FakeBuilder::default();
+        let core = AudioCore::new();
+        core.init_outputs_with("ltc", None, 48000, 0, &fb).unwrap();
+        core
+            .play_beep(1000.0, 0.01, 1.0, ChannelSel::Both)
+            .expect("shared beep must play");
+        let drained = fb.drain_shared_beep();
+        assert_eq!(
+            drained.len(),
+            beep_samples_len(8000, 0.01),
+            "shared ring receives the beep at the LTC unit's actual rate"
+        );
+    }
+
+    #[test]
+    fn test_play_beep_unavailable_is_err_no_fallback() {
+        let fb = FakeBuilder::with_failure(true, false);
+        let core = AudioCore::new();
+        core
+            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+            .unwrap();
+        assert!(
+            core.play_beep(1000.0, 0.01, 1.0, ChannelSel::Both).is_err(),
+            "beep on a failed dedicated output must Err (SD4: no silent fallback)"
+        );
+        assert_eq!(
+            fb.call_log().len(),
+            2,
+            "play_beep must not attempt any device open"
+        );
+    }
+
+    #[test]
+    fn test_play_beep_without_audio_is_err() {
+        let core = AudioCore::new();
+        assert!(core.play_beep(1000.0, 0.01, 1.0, ChannelSel::Both).is_err());
+    }
+
+    #[test]
+    fn test_init_beep_stream_replaces_dedicated_unit_without_touching_ltc() {
+        let fb = FakeBuilder::default();
+        let core = AudioCore::new();
+        core
+            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+            .unwrap();
+        let calls_before = fb.call_log().len();
+        let rate = core
+            .init_beep_stream_with("beep2", 48000, 0, &fb)
+            .expect("re-opening the dedicated beep unit must succeed");
+        assert_eq!(rate, 8000);
+        assert_eq!(
+            core.beep_status(),
+            BeepOutputState::Dedicated {
+                actual_rate: 8000
+            }
+        );
+        let calls = fb.call_log();
+        assert_eq!(
+            calls[calls_before..],
+            vec![("beep2".to_string(), AudioStreamKind::Beep)],
+            "only the beep unit is (re)opened — the LTC stream is untouched (SD3)"
+        );
+    }
+
+    #[test]
+    fn test_close_beep_stream_flips_to_shared_and_drops_unit() {
+        let fb = FakeBuilder::default();
+        let core = AudioCore::new();
+        core
+            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+            .unwrap();
+        core.close_beep_stream();
+        assert_eq!(core.beep_status(), BeepOutputState::SharedWithLtc);
+        assert!(
+            !fb.beep_alive.load(Ordering::Relaxed),
+            "the dedicated beep stream must be dropped on close"
+        );
+        assert!(
+            fb.ltc_alive.load(Ordering::Relaxed),
+            "the LTC stream must survive the beep close (SD3/F2)"
+        );
+        // Idempotent: closing again stays shared, no panic.
+        core.close_beep_stream();
+        assert_eq!(core.beep_status(), BeepOutputState::SharedWithLtc);
+    }
+
+    #[test]
+    fn test_shared_to_dedicated_leaves_shared_ring_drainable() {
+        // F2 in-flight semantics: a beep already in the shared ring finishes
+        // through the LTC stream's still-attached consumer.
+        let fb = FakeBuilder::default();
+        let core = AudioCore::new();
+        core.init_outputs_with("ltc", None, 48000, 0, &fb).unwrap();
+        core
+            .play_beep(1000.0, 0.01, 1.0, ChannelSel::Both)
+            .unwrap();
+        core
+            .init_beep_stream_with("beep", 48000, 0, &fb)
+            .unwrap();
+        let drained = fb.drain_shared_beep();
+        assert_eq!(
+            drained.len(),
+            beep_samples_len(8000, 0.01),
+            "the shared ring (and its LTC-stream consumer) must survive the dedicated switch"
+        );
+    }
 
     // ── SAMPLE_RATE_OPTIONS ───────────────────────────────────────────────
 
