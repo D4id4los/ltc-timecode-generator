@@ -9,7 +9,9 @@ use gui_engine::edit_state::EditState;
 use gui_engine::log_buffer::LogBuffer;
 use gui_engine::state::AppStateSnapshot;
 use gui_engine::timecode;
-use gui_engine::{ArcSwap, AudioEvent, AudioStreamKind, ChannelSel, SAMPLE_RATE_OPTIONS};
+#[cfg(test)]
+use gui_engine::AudioStreamKind;
+use gui_engine::{ArcSwap, AudioEvent, ChannelSel, SAMPLE_RATE_OPTIONS};
 use gui_engine::{JobKind, JobPhase, UnitState};
 use log::info;
 use slint::{ModelRc, SharedString, VecModel};

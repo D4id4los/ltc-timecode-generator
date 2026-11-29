@@ -428,7 +428,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn beep_device_roundtrips_and_absent_field_is_none() {
         let dir = tempfile::TempDir::new().unwrap();
         let cfg_path = dir.path().join("test_config.json");
@@ -468,6 +467,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn seed_snapshot_from_config_restores_offload_parent_if_exists() {
         let dir = tempfile::TempDir::new().unwrap();
         assert!(dir.path().exists());

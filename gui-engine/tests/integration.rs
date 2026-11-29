@@ -2271,10 +2271,15 @@ fn beep_recovery_ladder_counts_independently_and_never_stops_ltc() {
 /// Call-recording init seams: the typed proof of which streams a command
 /// (re)opened. `ltc_calls` records (ltc device, resolved beep device) of
 /// every AudioInitFn call; `beep_calls` records every BeepInitFn call.
+/// Recorded LTC init calls: (ltc device id, resolved beep device id).
+type LtcCallLog = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+/// Recorded dedicated beep init calls (device ids).
+type BeepCallLog = Arc<std::sync::Mutex<Vec<String>>>;
+
 #[derive(Clone)]
 struct CountingInits {
-    ltc_calls: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
-    beep_calls: Arc<std::sync::Mutex<Vec<String>>>,
+    ltc_calls: LtcCallLog,
+    beep_calls: BeepCallLog,
     fail_beep_ids: Vec<String>,
 }
 
