@@ -1873,7 +1873,14 @@ fn handle_event(
 
     warn!("{}", event_str);
 
-    match recovery_action(&event, els.recovery_attempts) {
+    // SD2: one decision table, kind-aware routing — the counter consumed
+    // (and the recovery executed) belong to the stream the event names.
+    let kind = event.stream_kind();
+    let attempts = match kind {
+        AudioStreamKind::Ltc => els.recovery_attempts,
+        AudioStreamKind::Beep => els.beep_recovery_attempts,
+    };
+    match recovery_action(&event, attempts) {
         Some(RecoveryAction::HardReset) => {
             // Full teardown-and-recreate: drop the orphaned cpal::Stream,
             // wait for OS driver cleanup, then re-init and restart if playing.
@@ -1882,19 +1889,36 @@ fn handle_event(
             els.current
                 .status
                 .set_audio("Stream dead — performing hard reset");
-            attempt_recovery(core, els, event_tx);
+            attempt_recovery(core, els, event_tx, kind);
         }
         Some(RecoveryAction::Attempt { next }) => {
-            els.recovery_attempts = next;
+            match kind {
+                AudioStreamKind::Ltc => els.recovery_attempts = next,
+                AudioStreamKind::Beep => els.beep_recovery_attempts = next,
+            }
             els.current.status.set_audio(format!(
                 "Recovery attempt {}/{}",
                 next, MAX_RECOVERY_ATTEMPTS
             ));
-            attempt_recovery(core, els, event_tx);
+            attempt_recovery(core, els, event_tx, kind);
         }
         Some(RecoveryAction::Exhausted) => {
-            els.current.is_playing = false;
-            els.current.status.set_audio("Recovery exhausted");
+            match kind {
+                AudioStreamKind::Ltc => {
+                    els.current.is_playing = false;
+                    els.current.status.set_audio("Recovery exhausted");
+                }
+                // SD2/SD4: beep exhaustion must never take LTC playback down;
+                // the published beep status turns Failed (clap has no beep).
+                AudioStreamKind::Beep => {
+                    els.current.beep_stream = BeepStreamStatus::Failed(
+                        "dedicated beep stream recovery exhausted".to_string(),
+                    );
+                    els.current
+                        .status
+                        .set_audio("Beep recovery exhausted — clap has no beep");
+                }
+            }
         }
         None => {}
     }
@@ -1902,35 +1926,66 @@ fn handle_event(
     let _ = event_tx.send(event);
 }
 
-fn attempt_recovery(core: &AudioCore, els: &mut EngineLoopState, event_tx: &Sender<AudioEvent>) {
-    let was_playing = els.current.is_playing;
-    let stored_tc = els.current.current_timecode;
+fn attempt_recovery(
+    core: &AudioCore,
+    els: &mut EngineLoopState,
+    event_tx: &Sender<AudioEvent>,
+    kind: AudioStreamKind,
+) {
+    match kind {
+        // Beep arm: cycle only the beep unit — the LTC stream and its
+        // attached shared ring are untouched (SD2/F2).
+        AudioStreamKind::Beep => {
+            core.close_beep_stream();
+            let Some(id) = els.last_beep_device_id.clone() else {
+                // No dedicated beep device configured — nothing to recover.
+                els.current.beep_stream = BeepStreamStatus::SharedWithLtc;
+                return;
+            };
+            let sample_rate = els.current.sample_rate;
+            els.current.beep_stream =
+                match (els.init_beep_output)(core, &id, sample_rate, BUFFER_SIZE) {
+                    Ok(_) => BeepStreamStatus::Running,
+                    Err(e) => {
+                        warn!("Beep stream recovery failed for '{}': {}", id, e);
+                        BeepStreamStatus::Failed(e)
+                    }
+                };
+        }
+        // Ltc arm: today's full teardown-and-recreate. The subsequent
+        // ensure_audio_init re-derives the beep device from snapshot state,
+        // so the beep routing is rebuilt identically in both modes (F2).
+        AudioStreamKind::Ltc => {
+            let was_playing = els.current.is_playing;
+            let stored_tc = els.current.current_timecode;
 
-    let _ = core.stop_ltc();
-    let _ = core.stop_output();
-    els.current.audio_initialized = false;
-    els.current.is_playing = false;
+            let _ = core.stop_ltc();
+            let _ = core.stop_output();
+            els.current.audio_initialized = false;
+            els.current.is_playing = false;
 
-    // Allow 150ms for the OS audio driver to release the hardware lock
-    // (ALSA/PulseAudio/PipeWire cleanup after dropping the cpal::Stream)
-    std::thread::sleep(Duration::from_millis(150));
+            // Allow 150ms for the OS audio driver to release the hardware lock
+            // (ALSA/PulseAudio/PipeWire cleanup after dropping the cpal::Stream)
+            std::thread::sleep(Duration::from_millis(150));
 
-    if ensure_audio_init(core, els, event_tx) && was_playing {
-        let _ = core.reset_ltc(stored_tc);
-        match core.start_ltc(
-            stored_tc,
-            els.current.fps(),
-            els.current.drop_frame(),
-            els.current.ltc_channel,
-            els.current.ltc_volume,
-        ) {
-            Ok(()) => {
-                els.current.is_playing = true;
-                els.current.current_timecode = stored_tc;
-                info!("Recovery succeeded");
-            }
-            Err(e) => {
-                error!("Recovery start_ltc failed: {}", e);
+            if ensure_audio_init(core, els, event_tx) && was_playing {
+                let _ = core.reset_ltc(stored_tc);
+                match core.start_ltc(
+                    stored_tc,
+                    els.current.fps(),
+                    els.current.drop_frame(),
+                    els.current.ltc_channel,
+                    els.current.ltc_volume,
+                ) {
+                    Ok(()) => {
+                        els.current.is_playing = true;
+                        els.current.current_timecode = stored_tc;
+                        info!("Recovery succeeded");
+                    }
+                    Err(e) => {
+                        error!("Recovery start_ltc failed: {}", e);
+                    }
+                }
             }
         }
     }
@@ -6283,6 +6338,239 @@ mod tests {
             buffer_min: 0,
             buffer_max: 0,
         }
+    }
+
+    #[test]
+    fn recovery_action_table_holds_for_both_stream_kinds() {
+        let devices_events = |kind: AudioStreamKind| {
+            vec![
+                AudioEvent::StreamDead { kind },
+                AudioEvent::RecoveryNeeded {
+                    kind,
+                    reason: "kind table".to_string(),
+                },
+            ]
+        };
+        for kind in [AudioStreamKind::Ltc, AudioStreamKind::Beep] {
+            for attempts in 0..=MAX_RECOVERY_ATTEMPTS {
+                // StreamDead always hard-resets without consuming an attempt.
+                assert_eq!(
+                    recovery_action(&AudioEvent::StreamDead { kind }, attempts),
+                    Some(RecoveryAction::HardReset),
+                );
+                // Soft events count up to MAX and then exhaust.
+                let expected = if attempts < MAX_RECOVERY_ATTEMPTS {
+                    Some(RecoveryAction::Attempt { next: attempts + 1 })
+                } else {
+                    Some(RecoveryAction::Exhausted)
+                };
+                assert_eq!(
+                    recovery_action(
+                        &AudioEvent::RecoveryNeeded {
+                            kind,
+                            reason: "soft".to_string(),
+                        },
+                        attempts
+                    ),
+                    expected,
+                    "kind {kind:?} at attempts={attempts}"
+                );
+            }
+            for ev in devices_events(kind) {
+                let _ = ev;
+            }
+        }
+    }
+
+    /// Routes one event through handle_event with recording seams; returns
+    /// the loop state afterwards.
+    fn routed(els: &mut EngineLoopState, event: AudioEvent) {
+        let core = AudioCore::new();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        els.audio_init = {
+            let log = Arc::clone(&log);
+            Box::new(move |_core, id, _beep, _rate, _buf| {
+                log.lock().unwrap().push(id.to_string());
+                Ok(48000)
+            })
+        };
+        let beep_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        els.init_beep_output = {
+            let beep_log = Arc::clone(&beep_log);
+            Box::new(move |_core, id, _rate, _buf| {
+                beep_log.lock().unwrap().push(id.to_string());
+                Ok(48000)
+            })
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        handle_event(event, &core, &tx, els);
+    }
+
+    #[test]
+    fn beep_kind_soft_event_bumps_only_the_beep_counter() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.is_playing = true;
+        els.last_beep_device_id = Some("beep1".to_string());
+
+        routed(
+            &mut els,
+            AudioEvent::RecoveryNeeded {
+                kind: AudioStreamKind::Beep,
+                reason: "beep soft".to_string(),
+            },
+        );
+
+        assert_eq!(els.beep_recovery_attempts, 1);
+        assert_eq!(
+            els.recovery_attempts, 0,
+            "a Beep-kind event must never touch the LTC counter (SD2)"
+        );
+        assert!(
+            els.current.is_playing,
+            "a beep soft attempt must not stop playback"
+        );
+        assert_eq!(els.current.beep_stream, BeepStreamStatus::Running);
+    }
+
+    #[test]
+    fn ltc_kind_soft_event_bumps_only_the_ltc_counter() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.is_playing = true;
+        els.beep_recovery_attempts = 2;
+        els.last_beep_device_id = Some("beep1".to_string());
+        // A failing init keeps the bumped counter visible (a successful
+        // re-init resets it to 0 by contract).
+        els.audio_init =
+            Box::new(|_core, _id, _beep, _rate, _buf| Err("forced ltc init failure".to_string()));
+
+        let core = AudioCore::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        handle_event(
+            AudioEvent::RecoveryNeeded {
+                kind: AudioStreamKind::Ltc,
+                reason: "ltc soft".to_string(),
+            },
+            &core,
+            &tx,
+            &mut els,
+        );
+
+        assert_eq!(els.recovery_attempts, 1);
+        assert_eq!(
+            els.beep_recovery_attempts, 2,
+            "an Ltc-kind event must never touch the beep counter (SD2)"
+        );
+        assert!(
+            !els.current.is_playing,
+            "the LTC recovery path stops playback while the stream is down"
+        );
+    }
+
+    #[test]
+    fn beep_exhaustion_sets_failed_and_leaves_playback_alone() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.is_playing = true;
+        els.beep_recovery_attempts = MAX_RECOVERY_ATTEMPTS;
+
+        routed(
+            &mut els,
+            AudioEvent::RecoveryNeeded {
+                kind: AudioStreamKind::Beep,
+                reason: "beep exhaust".to_string(),
+            },
+        );
+
+        assert!(
+            matches!(els.current.beep_stream, BeepStreamStatus::Failed(_)),
+            "beep exhaustion publishes Failed"
+        );
+        assert!(
+            els.current.is_playing,
+            "beep exhaustion must NOT stop LTC playback"
+        );
+        assert_eq!(els.recovery_attempts, 0);
+    }
+
+    #[test]
+    fn ltc_exhaustion_stops_playback_as_today() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.is_playing = true;
+        els.recovery_attempts = MAX_RECOVERY_ATTEMPTS;
+
+        routed(
+            &mut els,
+            AudioEvent::RecoveryNeeded {
+                kind: AudioStreamKind::Ltc,
+                reason: "ltc exhaust".to_string(),
+            },
+        );
+
+        assert!(!els.current.is_playing);
+        assert_eq!(els.beep_recovery_attempts, 0);
+    }
+
+    #[test]
+    fn beep_stream_dead_hard_resets_only_the_beep_unit() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.is_playing = true;
+        els.last_beep_device_id = Some("beep1".to_string());
+
+        routed(
+            &mut els,
+            AudioEvent::StreamDead {
+                kind: AudioStreamKind::Beep,
+            },
+        );
+
+        assert!(
+            els.current.is_playing,
+            "a Beep StreamDead must never stop LTC playback (SD2)"
+        );
+        assert_eq!(els.current.beep_stream, BeepStreamStatus::Running);
+        assert_eq!(els.recovery_attempts, 0);
+        assert_eq!(
+            els.beep_recovery_attempts, 0,
+            "the hard reset must not consume a soft attempt"
+        );
+    }
+
+    #[test]
+    fn ltc_recovery_rebuilds_beep_routing_dedicated() {
+        // Dedicated configured: the LTC recovery re-run of ensure_audio_init
+        // must pass the resolved beep device to the init seam (routing
+        // rebuilt identically, WP1 plan step 7).
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.is_playing = true;
+        els.current.devices = vec![audio_device("ltc"), audio_device("beep1")];
+        els.current.selected_device = Some("ltc".to_string());
+        els.current.beep_selected_device = Some("beep1".to_string());
+        els.last_device_id = Some("ltc".to_string());
+        els.last_beep_device_id = Some("beep1".to_string());
+
+        let core = AudioCore::new();
+        let seen_beep = Arc::new(std::sync::Mutex::new(Vec::new()));
+        els.audio_init = {
+            let seen_beep = Arc::clone(&seen_beep);
+            Box::new(move |_core, _id, beep, _rate, _buf| {
+                seen_beep.lock().unwrap().push(beep.map(|s| s.to_string()));
+                Ok(48000)
+            })
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        handle_event(
+            AudioEvent::StreamDead {
+                kind: AudioStreamKind::Ltc,
+            },
+            &core,
+            &tx,
+            &mut els,
+        );
+
+        assert_eq!(
+            *seen_beep.lock().unwrap(),
+            vec![Some("beep1".to_string())],
+            "the LTC recovery's re-init must re-open the dedicated beep unit with the same id"
+        );
     }
 
     #[test]
