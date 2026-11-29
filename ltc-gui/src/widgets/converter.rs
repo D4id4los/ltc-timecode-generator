@@ -9,8 +9,8 @@ use gui_engine::converter::{
     conversion_sanity_check_metadata_only, conversion_sanity_check_metadata_only_pure,
     conversion_sanity_check_pure, evaluate_readiness, format_blockers, preview_output_files,
     start_timecode_from_ltc, supported_audio_encoders, supported_containers, ChannelMap,
-    ConversionCheckError, ConversionPipeline, ConverterSettings, OutputKind, RecordingType,
-    SanityCheckInput,
+    ConversionCheckError, ConversionPipeline, ConverterSettings, LtcSourceIssue, OutputKind,
+    ReadinessInput, RecordingType, SanityCheckInput,
 };
 use gui_engine::duration::{format_duration_secs, group_duration_secs};
 use gui_engine::file_pattern::{group_display_key, MatchedGroup};
@@ -2741,6 +2741,13 @@ fn render_format_warnings(
             ui.add_space(4.0);
             render_warning_note(ui, &format!("⚠ {}", note), colors);
         }
+        // Non-blocking LTC-source warning (never disables the Convert
+        // button); the blocking guard outcomes surface through `readiness`
+        // as LtcSourceInvalid instead.
+        if let Some(ref issue) = state.latest.converter.ltc_source_warning {
+            ui.add_space(4.0);
+            render_warning_note(ui, &format!("⚠ {}", issue), colors);
+        }
     }
 }
 
@@ -3037,13 +3044,36 @@ fn render_set_start_row(
 
 // ── Convert button ─────────────────────────────────────────────────────
 
+/// Pure per-file-selection subset (SD10): the group's files filtered by
+/// the engine's `group_file_selection` entry. An absent entry means "all
+/// files" (the default representation), an entry lists the selected
+/// paths — deselected files are excluded, mirroring
+/// `assemble_converter_settings`' `input_files` subset.
+fn files_for_selection(files: &[PathBuf], selection: Option<&std::collections::BTreeSet<PathBuf>>) -> Vec<PathBuf> {
+    match selection {
+        None => files.to_vec(),
+        Some(sel) => files
+            .iter()
+            .filter(|f| sel.contains(*f))
+            .cloned()
+            .collect(),
+    }
+}
+
 fn selected_input_files(state: &AppState) -> Vec<PathBuf> {
     state
         .latest
         .converter
         .selected_group_idx
-        .and_then(|idx| state.latest.converter.groups.get(idx))
-        .map(|g| g.files.clone())
+        .and_then(|idx| {
+            state
+                .latest
+                .converter
+                .groups
+                .get(idx)
+                .map(|g| (g, state.latest.converter.group_file_selection.get(&idx)))
+        })
+        .map(|(g, selection)| files_for_selection(&g.files, selection))
         .unwrap_or_default()
 }
 
@@ -3081,13 +3111,23 @@ fn render_convert_button(
         .selected_group_idx
         .and_then(|idx| state.latest.converter.group_file_selection.get(&idx))
         .is_some_and(|s| s.is_empty());
-    let readiness = evaluate_readiness(
-        state.latest.converter.selected_group_idx.is_some(),
-        state.sh.conv.filename_prefix.value().is_empty(),
-        state.sh.conv.output_folder.value().as_os_str().is_empty(),
+    // The LTC source guard is engine-only (it needs the per-clip probes);
+    // mirror its blocker from the published readiness so the local
+    // shadow-driven recomputation agrees with the engine.
+    let ltc_source_invalid = state
+        .latest
+        .converter
+        .readiness
+        .iter()
+        .any(|b| matches!(b, gui_engine::ConvertBlocker::LtcSourceInvalid));
+    let readiness = evaluate_readiness(ReadinessInput {
+        has_group: state.latest.converter.selected_group_idx.is_some(),
+        prefix_empty: state.sh.conv.filename_prefix.value().is_empty(),
+        output_folder_empty: state.sh.conv.output_folder.value().as_os_str().is_empty(),
         selection_empty,
-        caps_opt.as_ref(),
-    );
+        ltc_source_invalid,
+        caps: caps_opt.as_ref(),
+    });
     let can_convert = readiness.can_convert;
 
     let sanity_ok = sanity.map(|r| r.is_ok()).unwrap_or(false);
@@ -3418,7 +3458,43 @@ fn render_conversion_progress(ui: &mut Ui, state: &mut AppState) {
 
 #[cfg(test)]
 mod tests {
+    use super::files_for_selection;
     use gui_engine::{FrameTimecode, LtcDecodeStatus, LtcDetectionResult, Timecode};
+    use std::collections::BTreeSet;
+
+    fn files() -> Vec<PathBuf> {
+        vec![
+            PathBuf::from("/card/A_C001.mp4"),
+            PathBuf::from("/card/A_C002.mp4"),
+            PathBuf::from("/card/A_C003.mp4"),
+        ]
+    }
+
+    #[test]
+    fn test_files_for_selection_absent_entry_means_all_files() {
+        assert_eq!(files_for_selection(&files(), None), files());
+    }
+
+    #[test]
+    fn test_files_for_selection_honours_subset() {
+        let sel: BTreeSet<PathBuf> = ["/card/A_C001.mp4", "/card/A_C003.mp4"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(
+            files_for_selection(&files(), Some(&sel)),
+            vec![
+                PathBuf::from("/card/A_C001.mp4"),
+                PathBuf::from("/card/A_C003.mp4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_files_for_selection_empty_entry_selects_nothing() {
+        let sel: BTreeSet<PathBuf> = BTreeSet::new();
+        assert!(files_for_selection(&files(), Some(&sel)).is_empty());
+    }
 
     fn make_result(
         status: LtcDecodeStatus,

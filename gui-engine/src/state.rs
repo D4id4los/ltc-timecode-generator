@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use crate::camera_meta::CameraInfo;
-use crate::converter::{ChannelMap, ConvertBlocker, FfmpegCapabilities, RecordingType};
+use crate::converter::{
+    ChannelMap, ConvertBlocker, FfmpegCapabilities, LtcSourceIssue, RecordingType,
+};
 use crate::ffprobe::VideoAudioProbe;
 use crate::file_pattern::MatchedGroup;
 use crate::job::{JobKind, JobStatus};
@@ -129,6 +131,11 @@ pub struct ConverterSnapshot {
     /// `ConvertBlocker::NoFilesSelected` blocker). Reset on recording
     /// selection and folder scans.
     pub group_file_selection: HashMap<usize, std::collections::BTreeSet<PathBuf>>,
+    /// Non-blocking LTC-source warning for the selected video group
+    /// (`DecodeSourceDeselected`). Blocking guard outcomes surface through
+    /// `readiness` as `ConvertBlocker::LtcSourceInvalid` instead. Cleared
+    /// together with the other derived converter data.
+    pub ltc_source_warning: Option<LtcSourceIssue>,
 }
 
 impl ConverterSnapshot {
@@ -530,6 +537,7 @@ impl AppStateSnapshot {
                 collision_warning: None,
                 duplicate_output_warning: None,
                 group_file_selection: HashMap::new(),
+                ltc_source_warning: None,
             },
             offload: OffloadSnapshot::initial(),
             session: None,

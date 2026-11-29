@@ -371,6 +371,12 @@ pub enum ConvertBlocker {
     /// Every file of the selected recording was deselected — there is
     /// nothing to convert.
     NoFilesSelected,
+    /// The selected LTC `(stream, channel)` pair is out of range for a
+    /// selected clip, or the selected clips' stream layouts differ — the
+    /// single-probe video execution would drop the wrong channel or miss
+    /// the LTC channel. Non-fatal variant of `LtcSourceIssue`
+    /// (`DecodeSourceDeselected` is a warning, not a blocker).
+    LtcSourceInvalid,
     FfmpegNotQueried,
     FfmpegMissing(Option<String>),
 }
@@ -381,13 +387,28 @@ pub struct ConvertReadiness {
     pub blockers: Vec<ConvertBlocker>,
 }
 
-pub fn evaluate_readiness(
-    has_group: bool,
-    prefix_empty: bool,
-    output_folder_empty: bool,
-    selection_empty: bool,
-    caps: Option<&FfmpegCapabilities>,
-) -> ConvertReadiness {
+/// Input to [`evaluate_readiness`]. A struct rather than a growing
+/// positional list (the workspace denies `too_many_arguments` at 7).
+#[derive(Clone, Debug)]
+pub struct ReadinessInput<'a> {
+    pub has_group: bool,
+    pub prefix_empty: bool,
+    pub output_folder_empty: bool,
+    pub selection_empty: bool,
+    /// The per-selection LTC source guard fired a blocking issue.
+    pub ltc_source_invalid: bool,
+    pub caps: Option<&'a FfmpegCapabilities>,
+}
+
+pub fn evaluate_readiness(input: ReadinessInput<'_>) -> ConvertReadiness {
+    let ReadinessInput {
+        has_group,
+        prefix_empty,
+        output_folder_empty,
+        selection_empty,
+        ltc_source_invalid,
+        caps,
+    } = input;
     let mut blockers = Vec::new();
     if !has_group {
         blockers.push(ConvertBlocker::NoRecording);
@@ -400,6 +421,9 @@ pub fn evaluate_readiness(
     }
     if has_group && selection_empty {
         blockers.push(ConvertBlocker::NoFilesSelected);
+    }
+    if ltc_source_invalid {
+        blockers.push(ConvertBlocker::LtcSourceInvalid);
     }
     match caps {
         None => blockers.push(ConvertBlocker::FfmpegNotQueried),
@@ -422,6 +446,7 @@ pub fn format_blockers(blockers: &[ConvertBlocker]) -> String {
             ConvertBlocker::NoPrefix => Some("set a filename prefix"),
             ConvertBlocker::NoOutputFolder => Some("choose an output folder"),
             ConvertBlocker::NoFilesSelected => Some("select at least one file"),
+            ConvertBlocker::LtcSourceInvalid => Some("select a valid LTC track source"),
             ConvertBlocker::FfmpegNotQueried | ConvertBlocker::FfmpegMissing(_) => None,
         })
         .collect();
@@ -432,7 +457,8 @@ pub fn format_blockers(blockers: &[ConvertBlocker]) -> String {
             ConvertBlocker::NoRecording
             | ConvertBlocker::NoPrefix
             | ConvertBlocker::NoOutputFolder
-            | ConvertBlocker::NoFilesSelected => None,
+            | ConvertBlocker::NoFilesSelected
+            | ConvertBlocker::LtcSourceInvalid => None,
             ConvertBlocker::FfmpegNotQueried => {
                 Some("ffmpeg availability is being checked…".to_string())
             }
@@ -571,7 +597,7 @@ mod tests {
 
     #[test]
     fn test_readiness_unqueried_caps_is_not_missing() {
-        let r = evaluate_readiness(true, false, false, false, None);
+        let r = rd(true, false, false, false, None);
         assert!(!r.can_convert);
         assert!(r.blockers.contains(&ConvertBlocker::FfmpegNotQueried));
         assert!(!r.blockers.contains(&ConvertBlocker::FfmpegMissing(None)));
@@ -580,7 +606,7 @@ mod tests {
     #[test]
     fn test_readiness_ready_when_all_met() {
         let caps = make_caps(true, BTreeSet::new(), BTreeSet::new());
-        let r = evaluate_readiness(true, false, false, false, Some(&caps));
+        let r = rd(true, false, false, false, Some(&caps));
         assert!(r.can_convert);
         assert!(r.blockers.is_empty());
     }
@@ -588,7 +614,7 @@ mod tests {
     #[test]
     fn test_readiness_missing_ffmpeg() {
         let caps = make_caps(false, BTreeSet::new(), BTreeSet::new());
-        let r = evaluate_readiness(true, false, false, false, Some(&caps));
+        let r = rd(true, false, false, false, Some(&caps));
         assert!(!r.can_convert);
         assert!(r.blockers.contains(&ConvertBlocker::FfmpegMissing(None)));
     }
@@ -597,7 +623,7 @@ mod tests {
     fn test_readiness_missing_ffmpeg_with_error() {
         let mut caps = make_caps(false, BTreeSet::new(), BTreeSet::new());
         caps.error_message = Some("permission denied".into());
-        let r = evaluate_readiness(true, false, false, false, Some(&caps));
+        let r = rd(true, false, false, false, Some(&caps));
         assert!(!r.can_convert);
         assert_eq!(
             r.blockers,
@@ -610,7 +636,7 @@ mod tests {
     #[test]
     fn test_readiness_no_group() {
         let caps = make_caps(true, BTreeSet::new(), BTreeSet::new());
-        let r = evaluate_readiness(false, false, false, false, Some(&caps));
+        let r = rd(false, false, false, false, Some(&caps));
         assert!(!r.can_convert);
         assert!(r.blockers.contains(&ConvertBlocker::NoRecording));
     }
@@ -618,7 +644,7 @@ mod tests {
     #[test]
     fn test_readiness_no_prefix() {
         let caps = make_caps(true, BTreeSet::new(), BTreeSet::new());
-        let r = evaluate_readiness(true, true, false, false, Some(&caps));
+        let r = rd(true, true, false, false, Some(&caps));
         assert!(!r.can_convert);
         assert!(r.blockers.contains(&ConvertBlocker::NoPrefix));
     }
@@ -626,7 +652,7 @@ mod tests {
     #[test]
     fn test_readiness_no_output_folder() {
         let caps = make_caps(true, BTreeSet::new(), BTreeSet::new());
-        let r = evaluate_readiness(true, false, true, false, Some(&caps));
+        let r = rd(true, false, true, false, Some(&caps));
         assert!(!r.can_convert);
         assert!(r.blockers.contains(&ConvertBlocker::NoOutputFolder));
     }
@@ -634,7 +660,7 @@ mod tests {
     #[test]
     fn test_readiness_multiple_blockers() {
         let caps = make_caps(true, BTreeSet::new(), BTreeSet::new());
-        let r = evaluate_readiness(false, true, true, false, Some(&caps));
+        let r = rd(false, true, true, false, Some(&caps));
         assert!(!r.can_convert);
         // Order is deterministic in evaluate_readiness: recording, prefix,
         // output folder.
@@ -646,6 +672,68 @@ mod tests {
                 ConvertBlocker::NoOutputFolder,
             ]
         );
+    }
+
+    /// ReadinessInput shorthand for the common positional shape
+    /// (has_group, prefix_empty, output_folder_empty, selection_empty, caps);
+    /// `ltc_source_invalid` defaults to false.
+    fn rd(
+        has_group: bool,
+        prefix_empty: bool,
+        output_folder_empty: bool,
+        selection_empty: bool,
+        caps: Option<&FfmpegCapabilities>,
+    ) -> ConvertReadiness {
+        evaluate_readiness(ReadinessInput {
+            has_group,
+            prefix_empty,
+            output_folder_empty,
+            selection_empty,
+            ltc_source_invalid: false,
+            caps,
+        })
+    }
+
+    #[test]
+    fn test_readiness_ltc_source_invalid_blocks_and_clears() {
+        let caps = make_caps(true, BTreeSet::new(), BTreeSet::new());
+        let r = evaluate_readiness(ReadinessInput {
+            has_group: true,
+            prefix_empty: false,
+            output_folder_empty: false,
+            selection_empty: false,
+            ltc_source_invalid: true,
+            caps: Some(&caps),
+        });
+        assert!(!r.can_convert);
+        assert!(r.blockers.contains(&ConvertBlocker::LtcSourceInvalid));
+        // Clearing the guard condition clears the blocker.
+        let r = rd(true, false, false, false, Some(&caps));
+        assert!(r.can_convert);
+    }
+
+    #[test]
+    fn test_readiness_ltc_source_blocker_ordered_before_ffmpeg() {
+        let caps = make_caps(false, BTreeSet::new(), BTreeSet::new());
+        let r = evaluate_readiness(ReadinessInput {
+            has_group: true,
+            prefix_empty: false,
+            output_folder_empty: false,
+            selection_empty: false,
+            ltc_source_invalid: true,
+            caps: Some(&caps),
+        });
+        let ltc_pos = r
+            .blockers
+            .iter()
+            .position(|b| *b == ConvertBlocker::LtcSourceInvalid)
+            .expect("LtcSourceInvalid present");
+        let ffmpeg_pos = r
+            .blockers
+            .iter()
+            .position(|b| matches!(b, ConvertBlocker::FfmpegMissing(_)))
+            .expect("FfmpegMissing present");
+        assert!(ltc_pos < ffmpeg_pos);
     }
 
     #[test]

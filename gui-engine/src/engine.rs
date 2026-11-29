@@ -13,9 +13,10 @@ use crate::command::{ConverterCommand, GuiCommand};
 use crate::config;
 use crate::converter::{
     apply_available_defaults, duplicate_output_names, duplicate_output_warning, evaluate_readiness,
-    output_collision_warning, preview_output_files, query_ffmpeg_capabilities,
+    ltc_source_guard, output_collision_warning, preview_output_files, query_ffmpeg_capabilities,
     select_best_combination, spawn_conversion_job, ChannelMap, ConversionPipeline,
-    ConverterSettings, FfmpegCapabilities, RecordingType,
+    ConverterSettings, FfmpegCapabilities, LtcSourceGuardInput, LtcSourceIssue, ReadinessInput,
+    RecordingType,
 };
 use crate::ffprobe::VideoAudioProbe;
 use crate::hw_cache;
@@ -2487,7 +2488,15 @@ fn seed_decode_state_from_probes(
 ) {
     if let Some(Ok(ref probe)) = probes.iter().find(|r| r.is_ok()) {
         state.decode.probe = Some(probe.clone());
-        state.decode.selected_stream = 0;
+        // Seed with the first audio stream's absolute ffprobe stream index
+        // — the semantics the decode UI and `ltc_video_source` both use —
+        // not the position 0, which is out of range whenever the audio
+        // stream is not stream 0 in the container.
+        state.decode.selected_stream = probe
+            .streams
+            .first()
+            .map(|s| s.stream_index)
+            .unwrap_or(0);
         state.decode.selected_channel = 0;
         state.decode.error = None;
     } else {
@@ -3193,14 +3202,17 @@ fn recompute_converter_derived(state: &mut AppStateSnapshot) {
     let caps = state.ffmpeg_caps.clone();
 
     // Readiness — no mutable borrow of converter yet
-    let selection_empty = selected_group_file_indices(state).is_empty();
-    let blockers = evaluate_readiness(
+    let sel_idx = selected_group_file_indices(state);
+    let selection_empty = sel_idx.is_empty();
+    let (ltc_source_invalid, ltc_source_warning) = evaluate_ltc_source_guard(state, &sel_idx);
+    let blockers = evaluate_readiness(ReadinessInput {
         has_group,
         prefix_empty,
-        output_empty,
+        output_folder_empty: output_empty,
         selection_empty,
-        caps.as_ref(),
-    )
+        ltc_source_invalid,
+        caps: caps.as_ref(),
+    })
     .blockers;
 
     // Compute warnings via a temporary settings assembly. The output preview
@@ -3224,6 +3236,46 @@ fn recompute_converter_derived(state: &mut AppStateSnapshot) {
     c.readiness = blockers;
     c.collision_warning = collision_warning;
     c.duplicate_output_warning = duplicate_warning;
+    c.ltc_source_warning = ltc_source_warning;
+}
+
+/// Run the per-selection LTC source guard for the selected group and map
+/// its result to the published pair: a blocking issue (blocker input for
+/// `evaluate_readiness`) and the non-blocking warning
+/// (`DecodeSourceDeselected`). `sel_idx` are the selected group-file
+/// indices (as computed by `selected_group_file_indices`).
+fn evaluate_ltc_source_guard(
+    state: &AppStateSnapshot,
+    sel_idx: &[usize],
+) -> (bool, Option<LtcSourceIssue>) {
+    let Some(settings) = assemble_converter_settings(state) else {
+        return (false, None);
+    };
+    let selected_probes: Vec<Option<VideoAudioProbe>> = sel_idx
+        .iter()
+        .map(|&i| state.converter.probes.get(i).cloned().flatten())
+        .collect();
+    // The decode-source clip is the first successfully probed clip of the
+    // full group (`seed_decode_state_from_probes` picks the same one).
+    let decode_source_idx = state
+        .converter
+        .probes
+        .iter()
+        .position(|p| p.is_some());
+    let deselected_source = decode_source_idx
+        .filter(|i| !sel_idx.contains(i))
+        .and_then(|i| state.converter.probes[i].as_ref());
+    match ltc_source_guard(LtcSourceGuardInput {
+        settings: &settings,
+        selected_probes: &selected_probes,
+        deselected_decode_source_probe: deselected_source,
+    }) {
+        Some(LtcSourceIssue::DecodeSourceDeselected) => {
+            (false, Some(LtcSourceIssue::DecodeSourceDeselected))
+        }
+        Some(_) => (true, None),
+        None => (false, None),
+    }
 }
 
 /// Ordered indices into the selected group's files that take part in the
