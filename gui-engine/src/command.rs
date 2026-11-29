@@ -19,6 +19,8 @@ pub enum GuiCommand {
     InitAudio,
     SetSampleRate(u32),
     SetDevice(String),
+    /// Select the beep output device; `None` = same as the LTC output (WP1/SD1).
+    SetBeepDevice(Option<String>),
     RefreshDevices,
     SetLtcChannel(ChannelSel),
     SetBeepChannel(ChannelSel),

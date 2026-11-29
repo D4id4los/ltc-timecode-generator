@@ -292,6 +292,37 @@ pub struct SessionConversionSnapshot {
     pub error: Option<String>,
 }
 
+// ── Beep stream status (engine-owned, WP1) ──────────────────────────────
+
+/// Published state of the beep output (SD1/SD4). `Failed` carries the
+/// stored open error; the GUI renders a persistent warning note while the
+/// status is `Failed` and clears it when the status leaves the variant.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BeepStreamStatus {
+    /// Beep rides the LTC stream (default; SD1).
+    SharedWithLtc,
+    /// Dedicated beep stream open.
+    Running,
+    /// Dedicated stream in its soft recovery ladder.
+    Recovering { attempt: u8 },
+    /// Dedicated open failed; clap has no beep (SD4 — no silent fallback).
+    Failed(String),
+}
+
+impl std::fmt::Display for BeepStreamStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BeepStreamStatus::SharedWithLtc => f.write_str("Beep on LTC output"),
+            BeepStreamStatus::Running => f.write_str("Dedicated beep output running"),
+            BeepStreamStatus::Recovering { attempt } => {
+                write!(f, "Beep output recovering (attempt {attempt})")
+            }
+            // Byte-identical to the stored open error (display boundary).
+            BeepStreamStatus::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
 // ── Status channels ─────────────────────────────────────────────────────
 
 /// Which subsystem last wrote to [`StatusChannels`].
@@ -416,6 +447,13 @@ pub struct AppStateSnapshot {
     /// ladder with typed values instead of status text. Reset to 0 by a
     /// successful audio (re-)init. Not rendered by any GUI.
     pub audio_recovery_attempts: u8,
+    /// Selected beep output device; `None` = same as LTC (SD1).
+    pub beep_selected_device: Option<String>,
+    /// Published beep-output state (see [`BeepStreamStatus`]).
+    pub beep_stream: BeepStreamStatus,
+    /// Soft-recovery attempt counter of the dedicated beep stream's ladder.
+    /// Independent of `audio_recovery_attempts` (SD2).
+    pub beep_recovery_attempts: u8,
     pub sample_rate: u32,
     pub sample_format_name: String,
 
@@ -495,6 +533,9 @@ impl AppStateSnapshot {
             selected_device: None,
             audio_initialized: false,
             audio_recovery_attempts: 0,
+            beep_selected_device: None,
+            beep_stream: BeepStreamStatus::SharedWithLtc,
+            beep_recovery_attempts: 0,
             sample_rate: suggest_sr,
             sample_format_name: String::new(),
             clapper: ClapperSnapshot {
@@ -646,6 +687,33 @@ mod tests {
         assert!((s.beep_volume - 0.5).abs() < 1e-6);
         assert!((s.beep_frequency - 1000.0).abs() < 1e-6);
         assert!((s.beep_duration - 0.5).abs() < 1e-6);
+    }
+
+    // ── Beep device / stream defaults (WP1 step 4) ────────────────────────
+
+    #[test]
+    fn test_initial_beep_device_and_stream_defaults() {
+        let s = initial_state();
+        assert_eq!(s.beep_selected_device, None, "None = same as LTC (SD1)");
+        assert_eq!(
+            s.beep_stream,
+            BeepStreamStatus::SharedWithLtc,
+            "default beep rides the LTC stream"
+        );
+        assert_eq!(s.beep_recovery_attempts, 0);
+    }
+
+    #[test]
+    fn test_beep_stream_status_display_carries_error_for_failed() {
+        // Display is the contract at the GUI display boundary (R3): Failed
+        // renders the stored open error; the healthy variants render prose.
+        let failed = BeepStreamStatus::Failed("device gone".to_string());
+        assert_eq!(failed.to_string(), "device gone");
+        assert!(!BeepStreamStatus::SharedWithLtc.to_string().is_empty());
+        assert!(!BeepStreamStatus::Running.to_string().is_empty());
+        assert!(!BeepStreamStatus::Recovering { attempt: 2 }
+            .to_string()
+            .is_empty());
     }
 
     // ── Audio device defaults ─────────────────────────────────────────────

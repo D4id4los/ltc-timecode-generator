@@ -154,9 +154,18 @@ struct EngineLoopState {
     current: AppStateSnapshot,
     last_tick: Instant,
     recovery_attempts: u8,
+    /// Dedicated beep stream's soft-recovery attempt counter (SD2:
+    /// independent of `recovery_attempts`).
+    beep_recovery_attempts: u8,
     log_id_counter: u64,
     last_device_id: Option<String>,
     previous_device: Option<String>,
+    /// Last beep device the engine successfully initialised (beep recovery
+    /// and revert target); `None` = shared with LTC.
+    last_beep_device_id: Option<String>,
+    /// Beep selection before the in-flight switch (revert target on
+    /// failure, SD3 shape).
+    previous_beep_device: Option<String>,
     /// Engine-internal auto-apply latches — user un-ticks survive decode re-runs
     last_auto_applied_ltc_gen: u64,
     last_auto_applied_group_ltc_gen: u64,
@@ -208,9 +217,12 @@ impl EngineLoopState {
             current: initial,
             last_tick: Instant::now(),
             recovery_attempts: 0,
+            beep_recovery_attempts: 0,
             log_id_counter: 0,
             last_device_id: None,
             previous_device: None,
+            last_beep_device_id: None,
+            previous_beep_device: None,
             last_auto_applied_ltc_gen: 0,
             last_auto_applied_group_ltc_gen: 0,
             pending_recording: None,
@@ -370,6 +382,7 @@ fn engine_main_loop(
         //    (Clap animation is GUI-local since Phase 5: the engine only
         //    bumps `clapper.clap_seq` in `cmd_clap`; no per-tick decay.)
         els.current.audio_recovery_attempts = els.recovery_attempts;
+        els.current.beep_recovery_attempts = els.beep_recovery_attempts;
         publish_if_changed(&mut els, &state);
 
         // 5. Sleep until next tick
@@ -474,6 +487,7 @@ fn process_command(
         }
 
         GuiCommand::SetDevice(device_id) => cmd_set_device(core, els, event_tx, device_id),
+        GuiCommand::SetBeepDevice(dev) => cmd_set_beep_device(core, els, dev),
 
         GuiCommand::RefreshDevices => cmd_refresh_devices(els),
 
@@ -745,6 +759,13 @@ fn cmd_set_device(
             ensure_audio_init(core, els, event_tx);
         }
     }
+}
+
+/// Select the beep output device (`None` = same as LTC, SD1). Full
+/// init/switch/revert behaviour lands with the cmd handler work below
+/// (WP1 step 6); this stores the engine-owned selection.
+fn cmd_set_beep_device(_core: &AudioCore, els: &mut EngineLoopState, device: Option<String>) {
+    els.current.beep_selected_device = device;
 }
 
 fn cmd_refresh_devices(els: &mut EngineLoopState) {
@@ -3854,9 +3875,12 @@ mod tests {
     fn engine_loop_state_defaults() {
         let els = test_els(AppStateSnapshot::initial());
         assert_eq!(els.recovery_attempts, 0);
+        assert_eq!(els.beep_recovery_attempts, 0);
         assert_eq!(els.log_id_counter, 0);
         assert_eq!(els.last_device_id, None);
         assert_eq!(els.previous_device, None);
+        assert_eq!(els.last_beep_device_id, None);
+        assert_eq!(els.previous_beep_device, None);
         assert_eq!(els.last_auto_applied_ltc_gen, 0);
         assert_eq!(els.last_auto_applied_group_ltc_gen, 0);
         assert_eq!(els.pending_recording, None);
@@ -6114,11 +6138,11 @@ mod tests {
         for attempts in 0..=MAX_RECOVERY_ATTEMPTS {
             assert_eq!(
                 recovery_action(
-                &AudioEvent::StreamDead {
-                    kind: AudioStreamKind::Ltc,
-                },
-                attempts,
-            ),
+                    &AudioEvent::StreamDead {
+                        kind: AudioStreamKind::Ltc,
+                    },
+                    attempts,
+                ),
                 Some(RecoveryAction::HardReset),
                 "StreamDead must hard-reset without consuming a soft attempt (attempts={attempts})"
             );

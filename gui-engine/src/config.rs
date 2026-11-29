@@ -254,6 +254,9 @@ pub struct ConverterConfig {
     /// Accessibility text scale in percent; `None` = pre-feature config.
     #[serde(default)]
     pub text_scale_percent: Option<u32>,
+    /// Selected beep output device id; `None` = same as LTC output (WP1/SD1).
+    #[serde(default)]
+    pub beep_device_id: Option<String>,
 }
 
 /// Base directory for all persisted config/cache state.
@@ -325,6 +328,13 @@ pub fn save_text_scale(percent: u32) {
     save(&cfg);
 }
 
+/// Persist the selected beep output device (`None` = same as LTC, WP1/SD1).
+pub fn save_beep_device(device: Option<&str>) {
+    let mut cfg = load();
+    cfg.beep_device_id = device.map(|d| d.to_string());
+    save(&cfg);
+}
+
 /// Seed engine snapshot fields from a loaded config.
 pub fn seed_snapshot_from_config(
     snapshot: &mut crate::state::AppStateSnapshot,
@@ -341,6 +351,8 @@ pub fn seed_snapshot_from_config(
     if let Some(percent) = cfg.text_scale_percent {
         snapshot.text_scale_percent = percent.clamp(50, 400);
     }
+    // Beep output device (WP1): `None` = same as LTC.
+    snapshot.beep_selected_device = cfg.beep_device_id.clone();
 }
 
 #[cfg(test)]
@@ -357,6 +369,7 @@ mod tests {
             last_input_folder: Some("/home/input".into()),
             last_offload_parent: None,
             text_scale_percent: None,
+            beep_device_id: None,
         };
         save_to(&cfg_path, &original);
 
@@ -384,6 +397,7 @@ mod tests {
             last_input_folder: None,
             last_offload_parent: None,
             text_scale_percent: Some(150),
+            beep_device_id: None,
         };
         save_to(&cfg_path, &original);
         assert_eq!(load_from(&cfg_path).text_scale_percent, Some(150));
@@ -404,6 +418,7 @@ mod tests {
                 last_input_folder: None,
                 last_offload_parent: None,
                 text_scale_percent: Some(10_000),
+                beep_device_id: None,
             },
         );
         assert_eq!(
@@ -413,6 +428,46 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn beep_device_roundtrips_and_absent_field_is_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg_path = dir.path().join("test_config.json");
+
+        let original = ConverterConfig {
+            last_input_folder: None,
+            last_offload_parent: None,
+            text_scale_percent: None,
+            beep_device_id: Some("usb-dac".into()),
+        };
+        save_to(&cfg_path, &original);
+        assert_eq!(load_from(&cfg_path).beep_device_id, Some("usb-dac".into()));
+
+        // Pre-feature config files (field absent) deserialize to None.
+        std::fs::write(
+            &cfg_path,
+            r#"{"last_input_folder": null, "last_offload_parent": null}"#,
+        )
+        .unwrap();
+        assert_eq!(load_from(&cfg_path).beep_device_id, None);
+    }
+
+    #[test]
+    fn seed_snapshot_seeds_beep_device_selection() {
+        let mut snapshot = crate::state::AppStateSnapshot::initial();
+        assert_eq!(snapshot.beep_selected_device, None);
+        let cfg = ConverterConfig {
+            last_input_folder: None,
+            last_offload_parent: None,
+            text_scale_percent: None,
+            beep_device_id: Some("second-card".into()),
+        };
+        seed_snapshot_from_config(&mut snapshot, &cfg);
+        assert_eq!(
+            snapshot.beep_selected_device,
+            Some("second-card".to_string())
+        );
+    }
+
     fn seed_snapshot_from_config_restores_offload_parent_if_exists() {
         let dir = tempfile::TempDir::new().unwrap();
         assert!(dir.path().exists());
@@ -421,6 +476,7 @@ mod tests {
             last_input_folder: None,
             last_offload_parent: Some(dir.path().to_string_lossy().to_string()),
             text_scale_percent: None,
+            beep_device_id: None,
         };
 
         let mut snapshot = crate::state::AppStateSnapshot::initial();
@@ -439,6 +495,7 @@ mod tests {
             last_input_folder: None,
             last_offload_parent: Some("/nonexistent/path/that/does/not/exist_42".into()),
             text_scale_percent: None,
+            beep_device_id: None,
         };
 
         let mut snapshot = crate::state::AppStateSnapshot::initial();
@@ -456,6 +513,7 @@ mod tests {
             last_input_folder: None,
             last_offload_parent: None,
             text_scale_percent: None,
+            beep_device_id: None,
         };
 
         let mut snapshot = crate::state::AppStateSnapshot::initial();
@@ -491,6 +549,7 @@ mod tests {
             last_input_folder: Some("/does/not/matter".into()),
             last_offload_parent: None,
             text_scale_percent: None,
+            beep_device_id: None,
         });
         let expected = dir.path().join(CONFIG_DIR).join(CONFIG_FILE);
         assert!(
