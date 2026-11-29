@@ -38,4 +38,17 @@ ignore = [
     # build-time proc macro only, no runtime attack surface.
     # Revisit: next keepawake/atspi bump.
     "RUSTSEC-2026-0372",
+    # RUSTSEC-2026-0543 — chrono unmaintained (soft-deprecated 2026-01-22,
+    # chronotope/chrono#1768: maintenance winding down, jiff recommended,
+    # takeover at the maintainer's discretion). Unmaintained notice only,
+    # no vulnerability. The project is not dead: upstream commits landed
+    # 2026-08-03 (from_isoywd_opt fix, NaiveDate iterator fix, clippy 1.97)
+    # and the latest release is v0.4.45 (2026-06-04). Risk: a vulnerability
+    # disclosed against chrono may sit unfixed. chrono is a direct
+    # dependency of gui-engine/ltc-gui/ltc-slint and also arrives
+    # transitively via slint/i-slint-core, so no lockfile bump can remove
+    # it; the real remedy is a migration to jiff or time (backlog item).
+    # Revisit: 2027-05-01, or immediately upon any vulnerability advisory
+    # against chrono.
+    "RUSTSEC-2026-0543",
 ]
