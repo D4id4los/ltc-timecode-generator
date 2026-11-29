@@ -2102,6 +2102,125 @@ fn test_stream_dead_hard_reset_does_not_bump_counter() {
     eng.shutdown();
 }
 
+// ── Real-audio two-stream behaviour (WP1 step 11, loud-skip gated) ────────
+
+/// SD1 byte-identical default: with no beep device selected, init and clap
+/// behave exactly as the single-stream engine did — typed snapshot checks.
+#[test]
+fn real_audio_default_beep_path_stays_shared_with_ltc() {
+    if !audio_available() {
+        eprintln!(
+            "--- SKIPPED: default beep path test needs a real audio output device (deviceless host)"
+        );
+        return;
+    }
+    let eng = spawn_default_engine();
+    eng.tx.send(GuiCommand::RefreshDevices).unwrap();
+    eng.tx.send(GuiCommand::SetFpsIndex(1)).unwrap();
+    let snap = wait_for_snapshot(&eng.state, "device enumeration to land", |s| {
+        s.applied_command_seq >= 2 && s.fps_index == 1
+    });
+    if snap.devices.is_empty() {
+        eprintln!("--- SKIPPED: default beep path test needs at least one audio device");
+        eng.shutdown();
+        return;
+    }
+    eng.tx.send(GuiCommand::InitAudio).unwrap();
+    eng.tx.send(GuiCommand::SetFpsIndex(2)).unwrap();
+    let snap = wait_for_snapshot(&eng.state, "audio init with shared beep", |s| {
+        s.applied_command_seq >= 4 && s.fps_index == 2
+    });
+    if !snap.audio_initialized {
+        eprintln!("--- SKIPPED: audio output could not be initialized on this host");
+        eng.shutdown();
+        return;
+    }
+    assert_eq!(
+        snap.beep_selected_device, None,
+        "default beep selection is None (same as LTC)"
+    );
+    assert_eq!(
+        snap.beep_stream,
+        gui_engine::state::BeepStreamStatus::SharedWithLtc,
+        "the default path opens exactly one shared stream (SD1)"
+    );
+
+    // The clap path is unchanged on the shared output (typed: seq + logs).
+    eng.tx.send(GuiCommand::Clap).unwrap();
+    eng.tx.send(GuiCommand::SetFpsIndex(3)).unwrap();
+    let snap = wait_for_snapshot(&eng.state, "the clap to land", |s| {
+        s.applied_command_seq >= 6 && s.fps_index == 3 && s.clapper.clap_seq == 1
+    });
+    assert_eq!(snap.clapper.clap_seq, 1);
+    assert_eq!(snap.clapper.logs.len(), 1);
+
+    eng.shutdown();
+}
+
+/// Two real devices: a dedicated beep switch while LTC is playing must
+/// never drop playback (SD3 end-to-end on real streams).
+#[test]
+fn real_audio_dedicated_beep_switch_keeps_ltc_playing() {
+    if !audio_available() {
+        eprintln!(
+            "--- SKIPPED: two-device beep test needs a real audio output device (deviceless host)"
+        );
+        return;
+    }
+    let eng = spawn_default_engine();
+    eng.tx.send(GuiCommand::RefreshDevices).unwrap();
+    eng.tx.send(GuiCommand::SetFpsIndex(1)).unwrap();
+    let snap = wait_for_snapshot(&eng.state, "device enumeration to land", |s| {
+        s.applied_command_seq >= 2 && s.fps_index == 1
+    });
+    if snap.devices.len() < 2 {
+        eprintln!(
+            "--- SKIPPED: two-device beep test needs at least two audio output devices, found {}",
+            snap.devices.len()
+        );
+        eng.shutdown();
+        return;
+    }
+    let ltc_id = snap.devices[0].id.clone();
+    let beep_id = snap.devices[1].id.clone();
+
+    eng.tx.send(GuiCommand::SetDevice(ltc_id.clone())).unwrap();
+    eng.tx.send(GuiCommand::SetLtcVolume(0.0)).unwrap();
+    eng.tx.send(GuiCommand::StartLtc).unwrap();
+    eng.tx.send(GuiCommand::SetFpsIndex(2)).unwrap();
+    let snap = wait_for_snapshot(&eng.state, "LTC to start playing", |s| {
+        s.applied_command_seq >= 6 && s.fps_index == 2 && s.is_playing
+    });
+    assert!(snap.audio_initialized);
+
+    // Switch the beep to the second device while LTC runs.
+    eng.tx
+        .send(GuiCommand::SetBeepDevice(Some(beep_id.clone())))
+        .unwrap();
+    eng.tx.send(GuiCommand::SetFpsIndex(3)).unwrap();
+    let snap = wait_for_snapshot(&eng.state, "the beep switch to land", |s| {
+        s.applied_command_seq >= 8 && s.fps_index == 3
+    });
+    assert!(
+        snap.is_playing,
+        "SD3: switching the beep device must never interrupt running LTC"
+    );
+    if snap.beep_stream == gui_engine::state::BeepStreamStatus::Running {
+        assert_eq!(
+            snap.beep_selected_device,
+            Some(beep_id),
+            "a successful dedicated open must publish the selection"
+        );
+    } else {
+        eprintln!(
+            "--- NOTE: the second device did not accept a second stream on this host (status {:?}); the SD3 floor (LTC kept playing) still holds",
+            snap.beep_stream
+        );
+    }
+
+    eng.shutdown();
+}
+
 // ── Beep recovery ladder end-to-end (WP1 step 10) ─────────────────────────
 
 #[test]
