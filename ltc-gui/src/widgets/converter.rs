@@ -2698,7 +2698,7 @@ fn render_audio_format_rows(
 }
 
 /// Tinted amber warning note frame.
-fn render_warning_note(ui: &mut Ui, text: &str, colors: &crate::theme::ThemeColors) {
+pub(crate) fn render_warning_note(ui: &mut Ui, text: &str, colors: &crate::theme::ThemeColors) {
     let (fill, stroke, _) = style::badge_colors(colors, style::BadgeTone::Warning);
     let warning_area = egui::Frame::new()
         .fill(fill)

@@ -1666,6 +1666,20 @@ mod tests {
     }
 
     #[test]
+    fn shadows_seed_beep_selected_device_from_snapshot() {
+        let mut snap = AppStateSnapshot::initial();
+        snap.beep_selected_device = Some("usb-dac".to_string());
+        let sh = Shadows::new(&snap);
+        assert_eq!(
+            *sh.beep_selected_device.value(),
+            Some("usb-dac".to_string()),
+            "the beep picker shadow must be seeded from the engine snapshot"
+        );
+        let sh = Shadows::new(&AppStateSnapshot::initial());
+        assert_eq!(*sh.beep_selected_device.value(), None);
+    }
+
+    #[test]
     fn audio_event_to_notification_maps_all_variants() {
         let (nt, _) = audio_event_to_notification(&AudioEvent::StreamError {
             kind: gui_engine::AudioStreamKind::Ltc,
@@ -1683,8 +1697,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(nt, NotificationType::Error);
-        let (nt, _) =
-            audio_event_to_notification(&AudioEvent::RecoveryNeeded {
+        let (nt, _) = audio_event_to_notification(&AudioEvent::RecoveryNeeded {
             kind: gui_engine::AudioStreamKind::Ltc,
             reason: "x".into(),
         })
@@ -1696,8 +1709,7 @@ mod tests {
         .unwrap();
         assert_eq!(nt, NotificationType::Warning);
         let (nt, msg) =
-            audio_event_to_notification(&AudioEvent::FramesDropped { total: 7 })
-        .unwrap();
+            audio_event_to_notification(&AudioEvent::FramesDropped { total: 7 }).unwrap();
         assert_eq!(nt, NotificationType::Warning);
         assert!(
             msg.contains('7'),

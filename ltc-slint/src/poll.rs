@@ -1446,14 +1446,14 @@ mod tests {
     #[test]
     fn audio_event_notifications_map_severity() {
         let (msg, sev) = audio_event_to_notification(&AudioEvent::Underrun {
-        kind: AudioStreamKind::Ltc,
-    });
+            kind: AudioStreamKind::Ltc,
+        });
         assert_eq!(sev, "warning");
         assert!(!msg.is_empty());
         let (msg, sev) = audio_event_to_notification(&AudioEvent::StreamError {
-        kind: AudioStreamKind::Ltc,
-        message: "x".into(),
-    });
+            kind: AudioStreamKind::Ltc,
+            message: "x".into(),
+        });
         assert_eq!(sev, "error");
         assert_eq!(msg, "x");
     }

@@ -58,6 +58,8 @@ pub struct Shadows {
     pub beep_channel: EditState<ChannelSel>,
     pub sample_rate: EditState<u32>,
     pub selected_device: EditState<Option<String>>,
+    /// Beep output device; `None` = same as LTC (WP1/SD1).
+    pub beep_selected_device: EditState<Option<String>>,
 
     // Decode (LTC verification section)
     pub decode_fps_index: EditState<usize>,
@@ -114,6 +116,7 @@ impl Shadows {
             beep_channel: EditState::new(s.beep_channel),
             sample_rate: EditState::new(s.sample_rate),
             selected_device: EditState::new(s.selected_device.clone()),
+            beep_selected_device: EditState::new(s.beep_selected_device.clone()),
             decode_fps_index: EditState::new(s.decode.fps_index),
             decode_stream: EditState::new(s.decode.selected_stream),
             decode_channel: EditState::new(s.decode.selected_channel),

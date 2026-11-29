@@ -1,3 +1,4 @@
+use super::converter::render_warning_note;
 use crate::text::{text, TextStyle};
 use egui::{Sense, Ui, Vec2};
 use gui_engine::command::GuiCommand;
@@ -320,6 +321,7 @@ fn render_audio_device(ui: &mut Ui, state: &mut AppState) {
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 render_device_combo(ui, state);
+                render_beep_device_combo(ui, state);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button("Refresh List")
@@ -330,10 +332,106 @@ fn render_audio_device(ui: &mut Ui, state: &mut AppState) {
                     }
                 });
             });
+            // SD4 (user addition): a persistent warning while the dedicated
+            // beep device failed to open; clears itself when the published
+            // status leaves Failed.
+            if beep_failure_note_visible(&state.latest.beep_stream) {
+                ui.add_space(8.0);
+                render_warning_note(
+                    ui,
+                    &format!(
+                        "\u{26a0} Clap beep unavailable: {}",
+                        state.latest.beep_stream
+                    ),
+                    &colors,
+                );
+            }
             ui.add_space(8.0);
             render_device_info_note(ui, &colors);
         });
     });
+}
+
+/// Pure visibility predicate for the SD4 failed-open note: visible only
+/// while the published beep status is Failed.
+fn beep_failure_note_visible(status: &gui_engine::state::BeepStreamStatus) -> bool {
+    matches!(status, gui_engine::state::BeepStreamStatus::Failed(_))
+}
+
+/// Pure combo-box label for the currently selected beep device id:
+/// `"Same as LTC"` for `None` or an unknown/stale id, the device's display
+/// name otherwise.
+fn beep_selected_text(
+    selected: Option<&String>,
+    devices: &[gui_engine::AudioDeviceInfo],
+) -> String {
+    selected
+        .and_then(|id| devices.iter().find(|d| &d.id == id))
+        .map(|d| device_display_name(&d.name, d.is_default))
+        .unwrap_or_else(|| "Same as LTC".to_string())
+}
+
+/// Beep output selector: the "Same as LTC output" entry (`None`) plus one
+/// entry per device. Switching it in either direction never interrupts a
+/// running LTC stream (SD3/F2) — hence no interruption caveat on hover.
+fn render_beep_device_combo(ui: &mut Ui, state: &mut AppState) {
+    let colors = state.theme.colors();
+    let device_names: Vec<String> = state
+        .latest
+        .devices
+        .iter()
+        .map(|d| device_display_name(&d.name, d.is_default))
+        .collect();
+    if device_names.is_empty() {
+        ui.label(text(ui, "Beep: same as LTC output").style(TextStyle::MonoLabel, &colors));
+        return;
+    }
+    bound::sync(
+        state,
+        |s| &mut s.sh.beep_selected_device,
+        state.latest.beep_selected_device.clone(),
+    );
+    let selected = state.sh.beep_selected_device.value().clone();
+    let selected_text = beep_selected_text(selected.as_ref(), &state.latest.devices);
+    ui.label(text(ui, "Beep:").style(TextStyle::Heading, &colors));
+    egui::ComboBox::from_id_salt("settings_beep_device_combo")
+        .selected_text(&selected_text)
+        .show_ui(ui, |ui| {
+            let active = selected.is_none();
+            if ui
+                .selectable_label(active, "Same as LTC output")
+                .on_hover_text(
+                    "Play the clap beep on the LTC interface (one shared output stream)",
+                )
+                .clicked()
+            {
+                bound::select_value(
+                    state,
+                    |s| &mut s.sh.beep_selected_device,
+                    selected.clone(),
+                    None,
+                    GuiCommand::SetBeepDevice,
+                );
+            }
+            for (i, dev) in state.latest.devices.clone().into_iter().enumerate() {
+                let active = selected.as_ref() == Some(&dev.id);
+                if ui
+                    .selectable_label(active, &device_names[i])
+                    .on_hover_text(
+                        "Play the clap beep on this output — switching never interrupts running LTC",
+                    )
+                    .clicked()
+                {
+                    bound::select_value(
+                        state,
+                        |s| &mut s.sh.beep_selected_device,
+                        selected.clone(),
+                        Some(dev.id.clone()),
+                        GuiCommand::SetBeepDevice,
+                    );
+                }
+            }
+        });
 }
 
 /// Pure display name for one device in the combo list: `"<name> (Default)"`
@@ -663,6 +761,44 @@ mod tests {
             buffer_min: 0,
             buffer_max: 0,
         }
+    }
+
+    #[test]
+    fn beep_selected_text_resolves_a_known_device() {
+        let devices = vec![device("a", "Built-in", false), device("b", "USB DAC", true)];
+        // test-lint: allow(text-pin): formatter output is the contract
+        assert_eq!(
+            beep_selected_text(Some(&"b".to_string()), &devices),
+            "USB DAC (Default)"
+        );
+        assert_eq!(
+            beep_selected_text(Some(&"a".to_string()), &devices),
+            "Built-in"
+        );
+    }
+
+    #[test]
+    fn beep_selected_text_falls_back_to_same_as_ltc() {
+        // test-lint: allow(text-pin): formatter output is the contract
+        assert_eq!(beep_selected_text(None, &[]), "Same as LTC");
+        // An unknown/stale id must not show a wrong device name.
+        assert_eq!(
+            beep_selected_text(Some(&"gone".to_string()), &[]),
+            "Same as LTC"
+        );
+    }
+
+    #[test]
+    fn beep_failure_note_visibility_follows_the_typed_status() {
+        use gui_engine::state::BeepStreamStatus;
+        assert!(beep_failure_note_visible(&BeepStreamStatus::Failed(
+            "device gone".to_string()
+        )));
+        assert!(!beep_failure_note_visible(&BeepStreamStatus::SharedWithLtc));
+        assert!(!beep_failure_note_visible(&BeepStreamStatus::Running));
+        assert!(!beep_failure_note_visible(&BeepStreamStatus::Recovering {
+            attempt: 1
+        }));
     }
 
     #[test]
