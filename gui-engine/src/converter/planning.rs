@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::converter::formats::{
     audio_encoder_to_output_format, copy_mode_container_for_input, extension_for_container,
 };
-use crate::converter::settings::{ConverterSettings, RecordingType};
+use crate::converter::settings::{ConversionPipeline, ConverterSettings, RecordingType};
 use crate::ffprobe::VideoAudioProbe;
 
 /// Describes how audio should be kept in a non-split output.
@@ -677,11 +677,124 @@ pub fn duplicate_output_warning(duplicate_names: &[String]) -> Option<String> {
     ))
 }
 
+// ── Per-selection LTC source guard (WP4 / SD9) ─────────────────────────
+
+/// Why the selected LTC source is unsafe for the selected subset of a
+/// video clip sequence. Execution (`execute_video_steps`) uses the first
+/// selected clip's probe for every non-concat step, so a pair or layout
+/// that does not hold for every selected clip can drop the wrong channel
+/// or miss the LTC channel entirely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LtcSourceIssue {
+    /// The selected `(stream, channel)` pair is out of range for at least
+    /// one selected clip.
+    PairOutOfRange,
+    /// The selected clips' stream layouts differ, so the single-probe
+    /// execution is unsafe for all of them.
+    LayoutMismatch,
+    /// The clip the LTC decode source probe came from is deselected, but
+    /// all selected clips share its layout — non-blocking warning.
+    DecodeSourceDeselected,
+}
+
+impl std::fmt::Display for LtcSourceIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LtcSourceIssue::PairOutOfRange => write!(
+                f,
+                "The selected LTC track is out of range for at least one \
+                 selected clip."
+            ),
+            LtcSourceIssue::LayoutMismatch => write!(
+                f,
+                "The selected clips have different audio stream layouts; \
+                 the LTC track selection may not exist in every clip. \
+                 Select a set of clips with matching track layouts."
+            ),
+            LtcSourceIssue::DecodeSourceDeselected => write!(
+                f,
+                "The clip the LTC track selection was detected on is \
+                 deselected. Conversion continues on the remaining clips, \
+                 which share its layout."
+            ),
+        }
+    }
+}
+
+/// The layout comparison key: the per-stream channel-count list. Two
+/// clips share a layout when this list is equal — file identity, codec
+/// and sample rate deliberately do not take part.
+pub fn stream_layout(probe: &VideoAudioProbe) -> Vec<usize> {
+    probe.streams.iter().map(|s| s.channels).collect()
+}
+
+/// Inputs for [`ltc_source_guard`].
+pub struct LtcSourceGuardInput<'a> {
+    /// The assembled converter settings (already subset to the selection).
+    pub settings: &'a ConverterSettings,
+    /// Per-clip probes of the selected subset, index-aligned with
+    /// `settings.input_files`. Unprobed clips (`None`) are unverifiable
+    /// and skipped — probing is asynchronous and the guard must not block
+    /// on data that has not arrived yet.
+    pub selected_probes: &'a [Option<VideoAudioProbe>],
+    /// The decode-source clip's probe, when that clip is NOT among the
+    /// selected ones. `None` when the source is selected (or unknown).
+    pub deselected_decode_source_probe: Option<&'a VideoAudioProbe>,
+}
+
+/// Pure per-selection LTC source guard. Returns the most severe issue in
+/// the fixed order `PairOutOfRange` > `LayoutMismatch` >
+/// `DecodeSourceDeselected` (blockers before the warning), or `None` when
+/// the selected subset is safe. Only fires for `VideoClipSequence`
+/// pipelines other than `MetadataOnly` with a selected LTC pair.
+pub fn ltc_source_guard(input: LtcSourceGuardInput<'_>) -> Option<LtcSourceIssue> {
+    if input.settings.pipeline == ConversionPipeline::MetadataOnly
+        || input.settings.recording_type != RecordingType::VideoClipSequence
+    {
+        return None;
+    }
+    let Some(pair) = input.settings.ltc_video_source else {
+        return None;
+    };
+
+    let probed: Vec<&VideoAudioProbe> =
+        input.selected_probes.iter().flatten().collect();
+
+    // Severity 1 — the pair must be in range for every probed selected clip.
+    let pair_in_range = |p: &VideoAudioProbe| {
+        p.streams
+            .iter()
+            .any(|s| s.stream_index == pair.0 && pair.1 < s.channels)
+    };
+    if probed.iter().any(|p| !pair_in_range(p)) {
+        return Some(LtcSourceIssue::PairOutOfRange);
+    }
+
+    // Severity 2 — the single-probe execution needs one shared layout.
+    let mut layouts = probed.iter().map(|p| stream_layout(p));
+    if let Some(first) = layouts.next() {
+        if layouts.any(|l| l != first) {
+            return Some(LtcSourceIssue::LayoutMismatch);
+        }
+    }
+
+    // Severity 3 — non-blocking: the decode-source clip is deselected, and
+    // the warning only applies while the selected clips still share its
+    // layout (otherwise a blocker above already fired).
+    if let Some(src) = input.deselected_decode_source_probe {
+        if probed.iter().all(|p| stream_layout(p) == stream_layout(src)) {
+            return Some(LtcSourceIssue::DecodeSourceDeselected);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::converter::test_fixtures::*;
     use crate::converter::{ChannelMap, ConversionPipeline, RecordingType};
+    use crate::ffprobe::AudioStreamInfo;
     use std::path::PathBuf;
 
     fn make_drop_settings(
@@ -696,6 +809,176 @@ mod tests {
         s.drop_ltc_track = drop_ltc;
         s.ltc_video_source = ltc_source;
         s
+    }
+
+    // ── stream_layout ──
+
+    #[test]
+    fn test_stream_layout_lists_per_stream_channel_counts() {
+        let mut probe = make_stereo_probe();
+        probe.streams.push(AudioStreamInfo {
+            stream_index: 2,
+            channels: 4,
+            codec_name: "pcm_s24le".to_string(),
+            sample_rate: 48000,
+        });
+        assert_eq!(stream_layout(&probe), vec![2, 4]);
+        assert_eq!(stream_layout(&make_mono_probe()), vec![1]);
+    }
+
+    // ── ltc_source_guard table ──
+
+    fn guard(
+        settings: &ConverterSettings,
+        selected_probes: &[Option<VideoAudioProbe>],
+        deselected_source: Option<&VideoAudioProbe>,
+    ) -> Option<LtcSourceIssue> {
+        ltc_source_guard(LtcSourceGuardInput {
+            settings,
+            selected_probes,
+            deselected_decode_source_probe: deselected_source,
+        })
+    }
+
+    fn settings_with_ltc(ltc_source: Option<(usize, usize)>) -> ConverterSettings {
+        let mut s = make_video_settings();
+        s.ltc_video_source = ltc_source;
+        s
+    }
+
+    #[test]
+    fn test_guard_clean_when_pair_in_range_and_layouts_match() {
+        let s = settings_with_ltc(Some((1, 0)));
+        let probes = vec![Some(make_stereo_probe()), Some(make_stereo_probe())];
+        assert_eq!(guard(&s, &probes, None), None);
+    }
+
+    #[test]
+    fn test_guard_pair_out_of_range_channel_missing() {
+        let s = settings_with_ltc(Some((1, 1)));
+        let probes = vec![Some(make_mono_probe())];
+        assert_eq!(
+            guard(&s, &probes, None),
+            Some(LtcSourceIssue::PairOutOfRange)
+        );
+    }
+
+    #[test]
+    fn test_guard_pair_out_of_range_stream_missing() {
+        let s = settings_with_ltc(Some((3, 0)));
+        let probes = vec![Some(make_stereo_probe()), Some(make_stereo_probe())];
+        assert_eq!(
+            guard(&s, &probes, None),
+            Some(LtcSourceIssue::PairOutOfRange)
+        );
+    }
+
+    #[test]
+    fn test_guard_pair_out_of_range_only_for_some_selected_clips() {
+        let s = settings_with_ltc(Some((1, 1)));
+        let probes = vec![Some(make_stereo_probe()), Some(make_mono_probe())];
+        assert_eq!(
+            guard(&s, &probes, None),
+            Some(LtcSourceIssue::PairOutOfRange)
+        );
+    }
+
+    #[test]
+    fn test_guard_layout_mismatch_when_selected_clips_differ() {
+        let s = settings_with_ltc(Some((1, 0)));
+        let probes = vec![Some(make_stereo_probe()), Some(make_mono_probe())];
+        assert_eq!(
+            guard(&s, &probes, None),
+            Some(LtcSourceIssue::LayoutMismatch)
+        );
+    }
+
+    #[test]
+    fn test_guard_pair_out_of_range_beats_layout_mismatch() {
+        // Stereo+mono differ (mismatch) and the pair (3,0) is out of range
+        // for both — the blocker with the fixed higher severity wins.
+        let s = settings_with_ltc(Some((3, 0)));
+        let probes = vec![Some(make_stereo_probe()), Some(make_mono_probe())];
+        assert_eq!(
+            guard(&s, &probes, None),
+            Some(LtcSourceIssue::PairOutOfRange)
+        );
+    }
+
+    #[test]
+    fn test_guard_decode_source_deselected_warns_when_layout_shared() {
+        let s = settings_with_ltc(Some((1, 0)));
+        let probes = vec![Some(make_stereo_probe())];
+        assert_eq!(
+            guard(&s, &probes, Some(&make_stereo_probe())),
+            Some(LtcSourceIssue::DecodeSourceDeselected)
+        );
+    }
+
+    #[test]
+    fn test_guard_layout_mismatch_beats_deselected_warning() {
+        // The deselected source is stereo; the selected clips are stereo
+        // and mono — the blocking mismatch outranks the warning, even
+        // though the pair (1,0) is in range everywhere.
+        let s = settings_with_ltc(Some((1, 0)));
+        let probes = vec![Some(make_stereo_probe()), Some(make_mono_probe())];
+        assert_eq!(
+            guard(&s, &probes, Some(&make_stereo_probe())),
+            Some(LtcSourceIssue::LayoutMismatch)
+        );
+    }
+
+    #[test]
+    fn test_guard_no_warning_when_deselected_source_layout_differs() {
+        // Source deselected, its layout does not match the selected
+        // clips' shared layout — not the documented warning case.
+        let s = settings_with_ltc(Some((1, 0)));
+        let probes = vec![Some(make_stereo_probe())];
+        assert_eq!(guard(&s, &probes, Some(&make_mono_probe())), None);
+    }
+
+    #[test]
+    fn test_guard_ignores_unprobed_selected_clips() {
+        let s = settings_with_ltc(Some((1, 0)));
+        let probes = vec![None, Some(make_stereo_probe())];
+        assert_eq!(guard(&s, &probes, None), None);
+    }
+
+    #[test]
+    fn test_guard_silent_without_ltc_pair() {
+        let s = settings_with_ltc(None);
+        let probes = vec![Some(make_stereo_probe()), Some(make_mono_probe())];
+        assert_eq!(guard(&s, &probes, None), None);
+    }
+
+    #[test]
+    fn test_guard_silent_for_audio_only_pipeline() {
+        let mut s = make_settings_audio_only();
+        s.ltc_video_source = Some((1, 0));
+        let probes = vec![Some(make_stereo_probe()), Some(make_mono_probe())];
+        assert_eq!(guard(&s, &probes, None), None);
+    }
+
+    #[test]
+    fn test_guard_silent_for_metadata_only_pipeline() {
+        let mut s = make_video_settings();
+        s.pipeline = ConversionPipeline::MetadataOnly;
+        s.ltc_video_source = Some((3, 0));
+        let probes = vec![Some(make_stereo_probe())];
+        assert_eq!(guard(&s, &probes, None), None);
+    }
+
+    #[test]
+    fn test_stream_layout_key_is_channel_counts_not_file_identity() {
+        // Two probes of differently-indexed streams with the same channel
+        // counts share a layout.
+        let mut a = make_stereo_probe();
+        let mut b = make_stereo_probe();
+        for (s, idx) in a.streams.iter_mut().zip(&mut b.streams) {
+            s.stream_index = 0;
+            idx.stream_index = 5;
+        }
+        assert_eq!(stream_layout(&a), stream_layout(&b));
     }
 
     #[test]

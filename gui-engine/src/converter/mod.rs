@@ -30,9 +30,9 @@ pub use settings::{ConversionPipeline, ConverterSettings, RecordingType};
 
 pub(crate) mod planning;
 pub use planning::{
-    duplicate_output_names, duplicate_output_warning, output_collision_warning,
-    plan_concat_outputs, plan_video_outputs, preview_output_files, AudioKeep, OutputKind,
-    PreviewOutput, VideoOutputStep,
+    duplicate_output_names, duplicate_output_warning, ltc_source_guard, output_collision_warning,
+    plan_concat_outputs, plan_video_outputs, preview_output_files, stream_layout, AudioKeep,
+    LtcSourceGuardInput, LtcSourceIssue, OutputKind, PreviewOutput, VideoOutputStep,
 };
 
 pub(crate) mod checks;
@@ -40,7 +40,7 @@ pub use checks::{
     conversion_sanity_check, conversion_sanity_check_metadata_only,
     conversion_sanity_check_metadata_only_pure, conversion_sanity_check_pure, evaluate_readiness,
     format_blockers, validate_conversion_paths, ConversionCheckError, ConvertBlocker,
-    ConvertReadiness, SanityCheckInput,
+    ConvertReadiness, ReadinessInput, SanityCheckInput,
 };
 
 pub(crate) mod args;
