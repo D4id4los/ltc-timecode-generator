@@ -8,7 +8,7 @@ pub fn supported_audio_encoders() -> Vec<(&'static str, &'static str)> {
         ("pcm_s24le", "PCM 24-bit — uncompressed, Resolve-compatible"),
         ("pcm_s16le", "PCM 16-bit — uncompressed, smaller"),
         ("aac", "AAC — compressed, good for MP4"),
-        ("libopus", "Opus — modern compressed, MKV/MOV only"),
+        ("libopus", "Opus — modern compressed, MKV only"),
     ]
 }
 

@@ -110,10 +110,7 @@ pub static VIDEO_CODECS: &[VideoCodecSpec] = &[
     VideoCodecSpec {
         id: "h264",
         label: "H.264 — maximum compatibility",
-        // No `mxf`: the mxf muxer fails every h264 candidate with "Invalid
-        // encoder type" at muxer-header time (ffmpeg 8.0.1, 2026-11-29
-        // runtime evidence) — MXF video is dnxhd only.
-        containers: &["mkv", "mov", "mp4"],
+        containers: &["mkv", "mov", "mp4", "mxf"],
         codec_args: NO_ARGS,
         candidates: &[
             EncoderCandidate {
@@ -169,8 +166,11 @@ pub static VIDEO_CODECS: &[VideoCodecSpec] = &[
     VideoCodecSpec {
         id: "h265",
         label: "H.265/HEVC — efficient, Resolve-compatible",
-        // No `mxf`: same mxf-muxer "Invalid encoder type" rejection as
-        // h264 (ffmpeg 8.0.1, 2026-11-29 runtime evidence).
+        // No `mxf`: ffmpeg ≥ 8's mxf muxer rejects HEVC for every encoder
+        // in the chain — libx265 fails at muxer-header time and hevc_nvenc
+        // fails with "could not find essence container ul, codec not
+        // currently supported in container" (2026-11-29 runtime evidence
+        // on ffmpeg 8.0.1). H.264 in mxf is fine and stays.
         containers: &["mkv", "mov", "mp4"],
         codec_args: &[("tag:v", "hvc1")],
         candidates: &[
@@ -634,10 +634,11 @@ mod tests {
         assert!(!codec_supports_container("prores", "mp4"));
         assert!(codec_supports_container("dnxhd", "mxf"));
         assert!(!codec_supports_container("dnxhd", "mp4"));
-        // ffmpeg 8.0.1 (2026-11-29 runtime evidence): mxf muxer fails
-        // h264/h265 with "Invalid encoder type" — MXF video is dnxhd only.
+        // ffmpeg ≥ 8's mxf muxer rejects HEVC (libx265 and hevc_nvenc both
+        // fail at muxer-header time; 2026-11-29 runtime evidence on 8.0.1).
         assert!(!codec_supports_container("h265", "mxf"));
-        assert!(!codec_supports_container("h264", "mxf"));
+        // h264 in mxf is fine (libx264 and h264_nvenc verified 2026-11-29).
+        assert!(codec_supports_container("h264", "mxf"));
         assert!(!codec_supports_container("unknown", "mkv"));
     }
 

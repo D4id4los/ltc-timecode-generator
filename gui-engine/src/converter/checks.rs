@@ -244,7 +244,8 @@ pub fn conversion_sanity_check_pure(
                 "prores" => "ProRes typically requires MOV or MKV containers.",
                 "av1" => "AV1 works in MKV and MP4 containers.",
                 "dnxhd" => "DNxHD requires MXF, MOV, or MKV containers.",
-                "h264" | "h265" => "H.264/HEVC work in all containers.",
+                "h264" => "H.264 works in all containers.",
+                "h265" => "HEVC does not work in the MXF container.",
                 _ => "",
             }
             .to_string(),
