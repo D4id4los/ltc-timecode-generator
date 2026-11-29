@@ -110,7 +110,10 @@ pub static VIDEO_CODECS: &[VideoCodecSpec] = &[
     VideoCodecSpec {
         id: "h264",
         label: "H.264 — maximum compatibility",
-        containers: &["mkv", "mov", "mp4", "mxf"],
+        // No `mxf`: the mxf muxer fails every h264 candidate with "Invalid
+        // encoder type" at muxer-header time (ffmpeg 8.0.1, 2026-11-29
+        // runtime evidence) — MXF video is dnxhd only.
+        containers: &["mkv", "mov", "mp4"],
         codec_args: NO_ARGS,
         candidates: &[
             EncoderCandidate {
@@ -166,7 +169,9 @@ pub static VIDEO_CODECS: &[VideoCodecSpec] = &[
     VideoCodecSpec {
         id: "h265",
         label: "H.265/HEVC — efficient, Resolve-compatible",
-        containers: &["mkv", "mov", "mp4", "mxf"],
+        // No `mxf`: same mxf-muxer "Invalid encoder type" rejection as
+        // h264 (ffmpeg 8.0.1, 2026-11-29 runtime evidence).
+        containers: &["mkv", "mov", "mp4"],
         codec_args: &[("tag:v", "hvc1")],
         candidates: &[
             EncoderCandidate {
@@ -629,8 +634,10 @@ mod tests {
         assert!(!codec_supports_container("prores", "mp4"));
         assert!(codec_supports_container("dnxhd", "mxf"));
         assert!(!codec_supports_container("dnxhd", "mp4"));
-        assert!(codec_supports_container("h265", "mxf"));
-        assert!(codec_supports_container("h264", "mxf"));
+        // ffmpeg 8.0.1 (2026-11-29 runtime evidence): mxf muxer fails
+        // h264/h265 with "Invalid encoder type" — MXF video is dnxhd only.
+        assert!(!codec_supports_container("h265", "mxf"));
+        assert!(!codec_supports_container("h264", "mxf"));
         assert!(!codec_supports_container("unknown", "mkv"));
     }
 

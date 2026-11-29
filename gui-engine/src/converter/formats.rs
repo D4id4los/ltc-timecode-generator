@@ -27,9 +27,16 @@ pub fn supported_containers() -> Vec<(&'static str, &'static str)> {
 pub fn container_supports_audio_encoder(container: &str, encoder: &str) -> bool {
     match container {
         "mkv" => matches!(encoder, "pcm_s24le" | "pcm_s16le" | "aac" | "libopus"),
-        "mov" => matches!(encoder, "pcm_s24le" | "pcm_s16le" | "aac" | "libopus"),
+        // No `libopus` on `mov`: ffmpeg 8.0.1's movenc refuses opus ("opus
+        // only supported in MP4") at muxer-header time (2026-11-29 runtime
+        // evidence) — same shape as the AV1/mov exclusion.
+        "mov" => matches!(encoder, "pcm_s24le" | "pcm_s16le" | "aac"),
         "mp4" => matches!(encoder, "pcm_s24le" | "pcm_s16le" | "aac"),
-        "mxf" => matches!(encoder, "pcm_s24le" | "pcm_s16le" | "aac"),
+        // No `aac` on `mxf`: the mxf muxer's pcm_rechunk bitstream filter
+        // rejects it ("Codec 'aac' is not supported by the bitstream
+        // filter 'pcm_rechunk'", ffmpeg 8.0.1, 2026-11-29) — MXF audio is
+        // uncompressed PCM only.
+        "mxf" => matches!(encoder, "pcm_s24le" | "pcm_s16le"),
         _ => false,
     }
 }
@@ -205,6 +212,12 @@ mod tests {
     fn test_container_rejects_incompatible_audio_encoder() {
         assert!(!container_supports_audio_encoder("mp4", "libopus"));
         assert!(!container_supports_audio_encoder("mxf", "libopus"));
+        // ffmpeg 8.0.1 (2026-11-29 runtime evidence): movenc refuses opus
+        // ("opus only supported in MP4"), so mov is not an opus container.
+        assert!(!container_supports_audio_encoder("mov", "libopus"));
+        // MXF's pcm_rechunk bitstream filter rejects aac ("Codec 'aac' is
+        // not supported by the bitstream filter 'pcm_rechunk'"): PCM only.
+        assert!(!container_supports_audio_encoder("mxf", "aac"));
     }
 
     #[test]

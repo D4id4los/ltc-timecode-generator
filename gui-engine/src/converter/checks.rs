@@ -256,9 +256,9 @@ pub fn conversion_sanity_check_pure(
             encoder: audio_encoder.to_string(),
             container: container.to_string(),
             hint: match audio_encoder {
-                "libopus" => "Opus is only supported in MKV and MOV containers.",
+                "libopus" => "Opus is only supported in the MKV container.",
                 "pcm_s24le" | "pcm_s16le" => "Uncompressed PCM works in all containers.",
-                "aac" => "AAC works in all containers.",
+                "aac" => "AAC works in all containers except MXF.",
                 _ => "",
             }
             .to_string(),
@@ -1039,7 +1039,40 @@ mod tests {
             Err(ConversionCheckError::IncompatibleAudioContainer {
                 encoder: "libopus".to_string(),
                 container: "mp4".to_string(),
-                hint: "Opus is only supported in MKV and MOV containers.".to_string(),
+                hint: "Opus is only supported in the MKV container.".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn test_pure_incompatible_audio_container_mxf_rejects_aac() {
+        // mxf+aac is now registry-gated: pcm_rechunk rejects aac (ffmpeg
+        // 8.0.1), so the sanity check must reject the pair with the MXF
+        // hint; mxf+pcm_s16le stays clean.
+        let caps = make_caps(
+            true,
+            ["aac", "dnxhd"].into_iter().collect(),
+            ["mxf"].into_iter().collect(),
+        );
+        let files = vec![PathBuf::from("/tmp/in.wav")];
+        let result = conversion_sanity_check_pure(SanityCheckInput {
+            container: "mxf",
+            video_codec: "dnxhd",
+            audio_encoder: "aac",
+            input_files: &files,
+            output_folder: Path::new("/tmp"),
+            filename_prefix: "out",
+            caps: &caps,
+            audio_suffix: Some("_a"),
+            video_suffix: Some("_v"),
+            copy_video: false,
+        });
+        assert_eq!(
+            result,
+            Err(ConversionCheckError::IncompatibleAudioContainer {
+                encoder: "aac".to_string(),
+                container: "mxf".to_string(),
+                hint: "AAC works in all containers except MXF.".to_string(),
             })
         );
     }
