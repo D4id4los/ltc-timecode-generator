@@ -756,6 +756,8 @@ fn cmd_set_ltc_device(
     event_tx: &Sender<AudioEvent>,
     device_id: String,
 ) {
+    let old_ltc_id = els.current.selected_device.clone().unwrap_or_default();
+
     if els.current.is_playing {
         let _ = core.stop_ltc();
         els.current.is_playing = false;
@@ -779,6 +781,37 @@ fn cmd_set_ltc_device(
             // fall back to the default/first device.
             ensure_audio_init(core, els, event_tx);
         }
+        return;
+    }
+
+    // WP1 step 8: re-resolve the beep unit against the new LTC device.
+    let new_ltc_id = els.current.selected_device.clone().unwrap_or_default();
+    let re_resolved =
+        ltc_switch_beep_re_resolution(&els.current.beep_selected_device, &old_ltc_id, &new_ltc_id);
+    if re_resolved != els.current.beep_selected_device {
+        els.current.beep_selected_device = re_resolved;
+    }
+    let beep_now = els.current.beep_selected_device.clone();
+    let dedicated = match &beep_now {
+        Some(id) => !id.is_empty() && *id != new_ltc_id,
+        None => false,
+    };
+    if dedicated {
+        let id = beep_now.unwrap_or_default();
+        let sample_rate = els.current.sample_rate;
+        if (els.init_beep_output)(core, &id, sample_rate, BUFFER_SIZE).is_ok() {
+            els.current.beep_stream = BeepStreamStatus::Running;
+            els.last_beep_device_id = Some(id);
+        } else {
+            els.current.beep_stream =
+                BeepStreamStatus::Failed(format!("beep device '{}' failed to re-open", id));
+        }
+    } else if els.last_beep_device_id.is_some() {
+        // The beep was dedicated and now resolves shared (pinned id followed
+        // the new LTC device): drop the dedicated unit.
+        core.close_beep_stream();
+        els.current.beep_stream = BeepStreamStatus::SharedWithLtc;
+        els.last_beep_device_id = None;
     }
 }
 
@@ -1689,6 +1722,21 @@ fn resolve_beep_device(
     match selected {
         Some(id) if !devices.iter().any(|d| &d.id == id) => None,
         Some(id) if id == ltc_device_id => None,
+        other => other.clone(),
+    }
+}
+
+/// Pure re-resolution of the beep selection after a successful LTC device
+/// switch (WP1 step 8): a beep id pinned to the *old* LTC device follows
+/// the new one; a genuinely distinct device keeps its own id; shared stays
+/// shared.
+fn ltc_switch_beep_re_resolution(
+    beep_selected: &Option<String>,
+    old_ltc: &str,
+    new_ltc: &str,
+) -> Option<String> {
+    match beep_selected {
+        Some(id) if id == old_ltc && id != new_ltc => Some(new_ltc.to_string()),
         other => other.clone(),
     }
 }
@@ -6341,6 +6389,78 @@ mod tests {
     }
 
     #[test]
+    fn ltc_switch_beep_re_resolution_table() {
+        // Pinned "same as LTC" by explicit id: follows the new LTC device.
+        assert_eq!(
+            ltc_switch_beep_re_resolution(&Some("old".to_string()), "old", "new"),
+            Some("new".to_string())
+        );
+        // Genuinely distinct device: keeps its own id.
+        assert_eq!(
+            ltc_switch_beep_re_resolution(&Some("other".to_string()), "old", "new"),
+            Some("other".to_string())
+        );
+        // Shared (None): stays shared.
+        assert_eq!(ltc_switch_beep_re_resolution(&None, "old", "new"), None);
+    }
+
+    #[test]
+    fn ltc_device_switch_with_pinned_beep_id_follows_the_new_ltc_device() {
+        let log = InitCallLog::new(vec![]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+        els.current.selected_device = Some("ltc".to_string());
+        els.last_device_id = Some("ltc".to_string());
+        // User pinned "same as LTC" by picking the explicit id.
+        els.current.beep_selected_device = Some("ltc".to_string());
+        els.last_beep_device_id = Some("ltc".to_string());
+
+        cmd_set_ltc_device(&core, &mut els, &event_tx_unused(), "ltc2".to_string());
+
+        assert_eq!(els.current.selected_device, Some("ltc2".to_string()));
+        assert_eq!(
+            els.current.beep_selected_device,
+            Some("ltc2".to_string()),
+            "the pinned beep selection must follow the new LTC device"
+        );
+        assert_eq!(
+            els.current.beep_stream,
+            BeepStreamStatus::SharedWithLtc,
+            "pinned-to-LTC means shared with the (new) LTC stream"
+        );
+        assert!(
+            log.beep_calls().is_empty(),
+            "no dedicated open is needed when the pinned id follows LTC"
+        );
+    }
+
+    #[test]
+    fn ltc_device_switch_with_distinct_beep_device_reopens_on_its_own_id() {
+        let log = InitCallLog::new(vec![]);
+        let core = AudioCore::new();
+        let mut els = els_for_beep_switch(&log);
+        els.current.selected_device = Some("ltc".to_string());
+        els.last_device_id = Some("ltc".to_string());
+        els.current.beep_selected_device = Some("beep1".to_string());
+        els.last_beep_device_id = Some("beep1".to_string());
+
+        cmd_set_ltc_device(&core, &mut els, &event_tx_unused(), "ltc2".to_string());
+
+        assert_eq!(els.current.selected_device, Some("ltc2".to_string()));
+        assert_eq!(
+            els.current.beep_selected_device,
+            Some("beep1".to_string()),
+            "a genuinely distinct beep device keeps its id"
+        );
+        assert_eq!(
+            log.beep_calls(),
+            vec!["beep1".to_string()],
+            "the dedicated beep unit is re-opened on its own id after the LTC rebuild"
+        );
+        assert_eq!(els.current.beep_stream, BeepStreamStatus::Running);
+    }
+
+    #[test]
     fn recovery_action_table_holds_for_both_stream_kinds() {
         let devices_events = |kind: AudioStreamKind| {
             vec![
@@ -6731,6 +6851,7 @@ mod tests {
         let mut els = test_els(AppStateSnapshot::initial());
         els.current.devices = vec![
             audio_device("ltc"),
+            audio_device("ltc2"),
             audio_device("beep1"),
             audio_device("beep2"),
         ];
