@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use audio_core::LtcDecodeError;
-use audio_core::{AudioCore, AudioEvent, AudioStreamKind, DecodeConfig, LtcDetectionResult};
+use audio_core::{
+    AudioCore, AudioDeviceInfo, AudioEvent, AudioStreamKind, DecodeConfig, LtcDetectionResult,
+};
 use log::{error, info, warn};
 
 use crate::command::{ConverterCommand, GuiCommand};
@@ -25,7 +27,7 @@ use crate::job::{
     self, spawn_job, JobEvent, JobFinal, JobItem, JobKind, JobOutcome, JobStatus, JobSupervisor,
 };
 use crate::offload::{run_offload_scan_job_with, DeviceNameSource, ScanProgress, SdCardInfo};
-use crate::state::{AppStateSnapshot, ClapLogItem, ClipDecodeState};
+use crate::state::{AppStateSnapshot, BeepStreamStatus, ClapLogItem, ClipDecodeState};
 use crate::timecode;
 
 const TICK_INTERVAL: Duration = Duration::from_millis(40);
@@ -84,7 +86,8 @@ pub type AudioEventsFn = Box<dyn Fn(&AudioCore) -> Vec<AudioEvent> + Send>;
 /// tests inject a failure so the recovery ladder behaves identically on
 /// audio-equipped dev machines and deviceless CI (a successful re-init
 /// resets the recovery counter, which would make it environment-dependent).
-pub type AudioInitFn = Box<dyn Fn(&AudioCore, &str, u32, u32) -> Result<u32, String> + Send>;
+pub type AudioInitFn =
+    Box<dyn Fn(&AudioCore, &str, Option<&str>, u32, u32) -> Result<u32, String> + Send>;
 
 /// Stage-2 HW-encoder validation: takes the full (unvalidated) stage-1 caps
 /// and returns the reconciled caps after test-encoding every HW candidate.
@@ -126,8 +129,8 @@ impl Default for EngineSeams {
                 crate::offload::run_offload_copy_job(ctx, plans, names, dest)
             }),
             audio_events: Box::new(|core| core.drain_events()),
-            init_output: Box::new(|core, device_id, sample_rate, buffer_size| {
-                core.init_output(device_id, sample_rate, buffer_size)
+            init_output: Box::new(|core, device_id, beep_device, sample_rate, buffer_size| {
+                core.init_outputs(device_id, beep_device, sample_rate, buffer_size)
             }),
             hw_validate: Box::new(hw_cache::default_hw_validate),
         }
@@ -234,8 +237,8 @@ impl EngineLoopState {
             offload_copy: Arc::new(|ctx, plans, names, dest| {
                 crate::offload::run_offload_copy_job(ctx, plans, names, dest)
             }),
-            audio_init: Box::new(|core, device_id, sample_rate, buffer_size| {
-                core.init_output(device_id, sample_rate, buffer_size)
+            audio_init: Box::new(|core, device_id, beep_device, sample_rate, buffer_size| {
+                core.init_outputs(device_id, beep_device, sample_rate, buffer_size)
             }),
             hw_validate: None,
             encoder_touched: false,
@@ -1577,6 +1580,32 @@ fn stepper_frame(state: &mut AppStateSnapshot, delta: i32) {
 
 // ── Audio init ──────────────────────────────────────────────────────────
 
+/// Pure beep-device resolution for init (WP1 step 5): `Some(id)` only when
+/// `id` exists in `devices` **and** differs from the LTC device id;
+/// anything else routes the beep shared with LTC (SD1). The stored
+/// selection itself is never modified here.
+fn resolve_beep_device(
+    selected: &Option<String>,
+    devices: &[AudioDeviceInfo],
+    ltc_device_id: &str,
+) -> Option<String> {
+    match selected {
+        Some(id) if !devices.iter().any(|d| &d.id == id) => None,
+        Some(id) if id == ltc_device_id => None,
+        other => other.clone(),
+    }
+}
+
+/// Map audio-core's typed post-init beep state onto the published
+/// [`BeepStreamStatus`] (SD4).
+fn beep_stream_status(state: audio_core::BeepOutputState) -> BeepStreamStatus {
+    match state {
+        audio_core::BeepOutputState::SharedWithLtc => BeepStreamStatus::SharedWithLtc,
+        audio_core::BeepOutputState::Dedicated { .. } => BeepStreamStatus::Running,
+        audio_core::BeepOutputState::Unavailable(e) => BeepStreamStatus::Failed(e),
+    }
+}
+
 fn ensure_audio_init(
     core: &AudioCore,
     els: &mut EngineLoopState,
@@ -1599,15 +1628,27 @@ fn ensure_audio_init(
 
     let max_attempts = 3;
     let mut last_error = String::new();
+    let beep_device = resolve_beep_device(&state.beep_selected_device, &state.devices, &device_id);
 
     for attempt in 1..=max_attempts {
-        match (els.audio_init)(core, &device_id, state.sample_rate, BUFFER_SIZE) {
+        match (els.audio_init)(
+            core,
+            &device_id,
+            beep_device.as_deref(),
+            state.sample_rate,
+            BUFFER_SIZE,
+        ) {
             Ok(actual_rate) => {
                 state.sample_rate = actual_rate;
                 state.audio_initialized = true;
                 state.sample_format_name = core.sample_format_name();
                 els.last_device_id = Some(device_id.clone());
+                els.last_beep_device_id = beep_device.clone();
                 els.recovery_attempts = 0;
+                // Publish the beep-output state the init produced (SD4): a
+                // failed dedicated beep open lands in Failed here while the
+                // LTC stream is up.
+                state.beep_stream = beep_stream_status(core.beep_status());
                 info!(
                     "Audio initialized at {} Hz on device {}",
                     actual_rate, device_id
@@ -1653,13 +1694,22 @@ fn try_init_device(core: &AudioCore, els: &mut EngineLoopState) -> bool {
         _ => return false,
     };
 
-    match (els.audio_init)(core, &device_id, state.sample_rate, BUFFER_SIZE) {
+    let beep_device = resolve_beep_device(&state.beep_selected_device, &state.devices, &device_id);
+    match (els.audio_init)(
+        core,
+        &device_id,
+        beep_device.as_deref(),
+        state.sample_rate,
+        BUFFER_SIZE,
+    ) {
         Ok(actual_rate) => {
             state.sample_rate = actual_rate;
             state.audio_initialized = true;
             state.sample_format_name = core.sample_format_name();
             els.last_device_id = Some(device_id);
+            els.last_beep_device_id = beep_device;
             els.recovery_attempts = 0;
+            state.beep_stream = beep_stream_status(core.beep_status());
             info!("Device switched, audio at {} Hz", actual_rate);
             true
         }
@@ -6118,6 +6168,143 @@ mod tests {
         assert_eq!(
             state.converter.settings.output_folder, second_dir,
             "second selection must still re-default after a no-op echo"
+        );
+    }
+
+    // ── Beep-device resolution + init paths (WP1 step 5) ──────────────────
+
+    fn audio_device(id: &str) -> AudioDeviceInfo {
+        AudioDeviceInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            is_default: false,
+            formats: Vec::new(),
+            channels_min: 2,
+            channels_max: 2,
+            sample_rate_min: 44100,
+            sample_rate_max: 48000,
+            buffer_min: 0,
+            buffer_max: 0,
+        }
+    }
+
+    #[test]
+    fn beep_device_resolution_table() {
+        let devices = vec![audio_device("a"), audio_device("b")];
+        assert_eq!(resolve_beep_device(&None, &devices, "a"), None);
+        assert_eq!(
+            resolve_beep_device(&Some("a".to_string()), &devices, "a"),
+            None,
+            "beep id equal to the LTC id routes shared (SD1)"
+        );
+        assert_eq!(
+            resolve_beep_device(&Some("b".to_string()), &devices, "a"),
+            Some("b".to_string()),
+            "a distinct known device routes dedicated"
+        );
+        assert_eq!(
+            resolve_beep_device(&Some("ghost".to_string()), &devices, "a"),
+            None,
+            "an unknown id routes shared (the selection itself stays untouched)"
+        );
+    }
+
+    /// Records the beep-device argument the seam received.
+    fn recording_audio_init(
+        seen: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        fail: bool,
+    ) -> AudioInitFn {
+        Box::new(move |_core, _ltc, beep, _rate, _buf| {
+            seen.lock().unwrap().push(beep.map(|s| s.to_string()));
+            if fail {
+                Err("forced audio init failure".to_string())
+            } else {
+                Ok(48000)
+            }
+        })
+    }
+
+    #[test]
+    fn ensure_audio_init_passes_resolved_beep_device_to_seam() {
+        let core = AudioCore::new();
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.devices = vec![audio_device("a"), audio_device("b")];
+        els.current.selected_device = Some("a".to_string());
+        els.current.beep_selected_device = Some("b".to_string());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        els.audio_init = recording_audio_init(Arc::clone(&seen), false);
+
+        assert!(ensure_audio_init(&core, &mut els, &event_tx_unused()));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some("b".to_string())],
+            "the distinct beep device must reach the init seam"
+        );
+        assert!(els.current.audio_initialized);
+        // The fake seam never opened a real core, whose beep status is
+        // shared — the published status must mirror it.
+        assert_eq!(els.current.beep_stream, BeepStreamStatus::SharedWithLtc);
+    }
+
+    #[test]
+    fn ensure_audio_init_collapses_beep_id_equal_to_ltc_id() {
+        let core = AudioCore::new();
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.devices = vec![audio_device("a"), audio_device("b")];
+        els.current.selected_device = Some("a".to_string());
+        els.current.beep_selected_device = Some("a".to_string());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        els.audio_init = recording_audio_init(Arc::clone(&seen), false);
+
+        assert!(ensure_audio_init(&core, &mut els, &event_tx_unused()));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![None],
+            "beep id == LTC id must pass None (single shared stream, SD1)"
+        );
+    }
+
+    #[test]
+    fn ensure_audio_init_failure_leaves_beep_status_untouched() {
+        let core = AudioCore::new();
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.devices = vec![audio_device("a")];
+        els.current.selected_device = Some("a".to_string());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        els.audio_init = recording_audio_init(Arc::clone(&seen), true);
+
+        assert!(!ensure_audio_init(&core, &mut els, &event_tx_unused()));
+        assert!(!els.current.audio_initialized);
+        assert_eq!(els.current.beep_stream, BeepStreamStatus::SharedWithLtc);
+    }
+
+    #[test]
+    fn try_init_device_passes_resolved_beep_device_to_seam() {
+        let core = AudioCore::new();
+        let mut els = test_els(AppStateSnapshot::initial());
+        els.current.devices = vec![audio_device("a"), audio_device("b")];
+        els.current.selected_device = Some("a".to_string());
+        els.current.beep_selected_device = Some("b".to_string());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        els.audio_init = recording_audio_init(Arc::clone(&seen), false);
+
+        assert!(try_init_device(&core, &mut els));
+        assert_eq!(*seen.lock().unwrap(), vec![Some("b".to_string())]);
+    }
+
+    #[test]
+    fn beep_stream_status_maps_core_status() {
+        assert_eq!(
+            beep_stream_status(audio_core::BeepOutputState::SharedWithLtc),
+            BeepStreamStatus::SharedWithLtc
+        );
+        assert_eq!(
+            beep_stream_status(audio_core::BeepOutputState::Dedicated { actual_rate: 48000 }),
+            BeepStreamStatus::Running
+        );
+        assert_eq!(
+            beep_stream_status(audio_core::BeepOutputState::Unavailable("nope".into())),
+            BeepStreamStatus::Failed("nope".into())
         );
     }
 

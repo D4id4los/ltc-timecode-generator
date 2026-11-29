@@ -1,7 +1,5 @@
 use crate::ltc_encoder::{self, generate_ltc_frame_stereo, increment_timecode};
-use crate::{
-    AudioDeviceInfo, AudioEvent, AudioStreamKind, ChannelSel, Timecode,
-};
+use crate::{AudioDeviceInfo, AudioEvent, AudioStreamKind, ChannelSel, Timecode};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use keepawake::{Builder as WakeBuilder, KeepAwake};
 use log::{error, info, warn};
@@ -184,7 +182,13 @@ impl AudioCore {
         sample_rate: u32,
         buffer_size: u32,
     ) -> Result<u32, String> {
-        self.init_outputs_with(ltc_device, beep_device, sample_rate, buffer_size, &CpalUnitBuilder)
+        self.init_outputs_with(
+            ltc_device,
+            beep_device,
+            sample_rate,
+            buffer_size,
+            &CpalUnitBuilder,
+        )
     }
 
     /// Builder-injected variant of [`AudioCore::init_outputs`] (device-free
@@ -243,11 +247,14 @@ impl AudioCore {
         let ltc_actual_rate = ltc_unit.actual_rate;
         let fmt_name = ltc_unit.format_name.clone();
         {
-            let mut ltc_state = ltc.lock().map_err(|e| format!("LTC state lock error: {}", e))?;
+            let mut ltc_state = ltc
+                .lock()
+                .map_err(|e| format!("LTC state lock error: {}", e))?;
             ltc_state.sample_rate = ltc_actual_rate;
         }
 
-        let (beep, _fallback_rate) = if beep_route(beep_device, ltc_device) == BeepRoute::Dedicated {
+        let (beep, _fallback_rate) = if beep_route(beep_device, ltc_device) == BeepRoute::Dedicated
+        {
             let beep_device_id = beep_device.unwrap_or_default();
             let beep_rb = HeapRb::<f32>::new(BEEP_RING_CAPACITY);
             let (beep_producer, beep_consumer) = beep_rb.split();
@@ -256,9 +263,7 @@ impl AudioCore {
                 sample_rate,
                 buffer_size,
                 kind: AudioStreamKind::Beep,
-                role: StreamRole::BeepOnly {
-                    beep_consumer,
-                },
+                role: StreamRole::BeepOnly { beep_consumer },
                 events: self.events.clone(),
             }) {
                 Ok(unit) => {
@@ -642,16 +647,15 @@ impl AudioCore {
         // behaviour byte-for-byte), dedicated → the beep unit's own ring at
         // its own actual rate (F4), unavailable/absent audio → Err (SD4:
         // no silent fallback into the LTC ring).
-        let (producer, unit): (
-            &Arc<Mutex<HeapProd<f32>>>,
-            &StreamUnit,
-        ) = match audio.as_ref() {
+        let (producer, unit): (&Arc<Mutex<HeapProd<f32>>>, &StreamUnit) = match audio.as_ref() {
             Some(out) => match &out.beep {
                 BeepOutput::Shared => (&out.ltc_beep_producer, &out.ltc_unit),
                 BeepOutput::Dedicated(b) => (&b.producer, &b.unit),
                 BeepOutput::Unavailable(_) => {
-                    return Err("beep output not available (dedicated beep device failed to open)"
-                        .to_string())
+                    return Err(
+                        "beep output not available (dedicated beep device failed to open)"
+                            .to_string(),
+                    )
                 }
             },
             None => return Err("beep output not available (audio not initialized)".to_string()),
@@ -681,7 +685,8 @@ impl AudioCore {
         // Ensure playback is active so the beep is audible even without
         // active LTC (self-start, exactly as today).
         if !unit.playing.load(Ordering::Relaxed) {
-            unit.play().map_err(|e| format!("Failed to start playback for beep: {}", e))?;
+            unit.play()
+                .map_err(|e| format!("Failed to start playback for beep: {}", e))?;
             unit.playing.store(true, Ordering::Relaxed);
         }
         Ok(())
@@ -1037,13 +1042,7 @@ impl UnitBuilder for CpalUnitBuilder {
             last_underrun_emit: Arc::new(Mutex::new(None)),
         };
 
-        let stream = build_stream_for_format(
-            &device,
-            &stream_config,
-            sample_format,
-            role,
-            ctx,
-        )?;
+        let stream = build_stream_for_format(&device, &stream_config, sample_format, role, ctx)?;
 
         Ok(StreamUnit {
             stream: Box::new(CpalStream(stream)),
@@ -1198,10 +1197,13 @@ where
                 if underrun_this_block && streaming.load(Ordering::Relaxed) {
                     underrun_count.fetch_add(1, Ordering::Relaxed);
                     if kind == AudioStreamKind::Beep {
-                        let mut last = last_underrun_emit
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        emit_beep_underrun_event(&mut last, Instant::now(), UNDERRUN_EVENT_THROTTLE, &events);
+                        let mut last = last_underrun_emit.lock().unwrap_or_else(|e| e.into_inner());
+                        emit_beep_underrun_event(
+                            &mut last,
+                            Instant::now(),
+                            UNDERRUN_EVENT_THROTTLE,
+                            &events,
+                        );
                     }
                 }
             },
@@ -1679,9 +1681,9 @@ fn run_watchdog_tick(
             let reason = watchdog_reason(STALL_TIMEOUT, attempt, MAX_ATTEMPTS);
             if let Ok(mut ev) = events.lock() {
                 ev.push(AudioEvent::RecoveryNeeded {
-                kind: AudioStreamKind::Ltc,
-                reason,
-            });
+                    kind: AudioStreamKind::Ltc,
+                    reason,
+                });
             }
             WatchdogOutcome::Recover { backoff }
         }
@@ -1689,7 +1691,9 @@ fn run_watchdog_tick(
             error!("LTC scheduler: audio callback has not fired for 500ms — stream appears dead");
             error!("LTC scheduler: 3 recovery attempts exhausted — stream permanently dead");
             if let Ok(mut ev) = events.lock() {
-                ev.push(AudioEvent::StreamDead { kind: AudioStreamKind::Ltc });
+                ev.push(AudioEvent::StreamDead {
+                    kind: AudioStreamKind::Ltc,
+                });
             }
             WatchdogOutcome::Dead
         }
@@ -1710,7 +1714,9 @@ fn detect_underruns(
             new_underruns, current_underrun
         );
         if let Ok(mut ev) = events.lock() {
-            ev.push(AudioEvent::Underrun { kind: AudioStreamKind::Ltc });
+            ev.push(AudioEvent::Underrun {
+                kind: AudioStreamKind::Ltc,
+            });
         }
         *last_underrun_value = current_underrun;
     }
@@ -2389,12 +2395,9 @@ mod tests {
 
         // Inject an event (same-crate test: direct field access) so the
         // second drain actually has something to observe.
-        core.events
-            .lock()
-            .unwrap()
-            .push(AudioEvent::Underrun {
-                kind: AudioStreamKind::Ltc,
-            });
+        core.events.lock().unwrap().push(AudioEvent::Underrun {
+            kind: AudioStreamKind::Ltc,
+        });
         let drained = core.drain_events();
         assert_eq!(drained.len(), 1, "injected event must be drained once");
         assert!(matches!(
@@ -2431,7 +2434,11 @@ mod tests {
 
         let mut data = vec![0.0f32; 48];
         let underrun = beep_callback_block(&mut cons, &mut data);
-        assert_eq!(&data[..40], &samples[..40], "ring content must pass through untouched");
+        assert_eq!(
+            &data[..40],
+            &samples[..40],
+            "ring content must pass through untouched"
+        );
         assert!(
             data[40..].iter().all(|&v| v == 0.0),
             "samples beyond the ring must be silence"
@@ -2463,7 +2470,11 @@ mod tests {
         assert!(beep_underrun_event_due(last, t0, throttle));
         last = Some(t0);
         // Back-to-back block inside the window is throttled.
-        assert!(!beep_underrun_event_due(last, t0 + Duration::from_millis(100), throttle));
+        assert!(!beep_underrun_event_due(
+            last,
+            t0 + Duration::from_millis(100),
+            throttle
+        ));
         // Exactly at the boundary: still throttled (strict >).
         assert!(!beep_underrun_event_due(last, t0 + throttle, throttle));
         // Past the window emits again.
@@ -2482,11 +2493,25 @@ mod tests {
         let mut last: Option<Instant> = None;
 
         emit_beep_underrun_event(&mut last, t0, throttle, &events);
-        emit_beep_underrun_event(&mut last, t0 + Duration::from_millis(100), throttle, &events);
-        emit_beep_underrun_event(&mut last, t0 + Duration::from_millis(200), throttle, &events);
+        emit_beep_underrun_event(
+            &mut last,
+            t0 + Duration::from_millis(100),
+            throttle,
+            &events,
+        );
+        emit_beep_underrun_event(
+            &mut last,
+            t0 + Duration::from_millis(200),
+            throttle,
+            &events,
+        );
         {
             let ev = events.lock().unwrap();
-            assert_eq!(ev.len(), 1, "back-to-back underrun blocks emit one event (F3)");
+            assert_eq!(
+                ev.len(),
+                1,
+                "back-to-back underrun blocks emit one event (F3)"
+            );
             assert!(matches!(
                 ev[0],
                 AudioEvent::Underrun {
@@ -2494,7 +2519,12 @@ mod tests {
                 }
             ));
         }
-        emit_beep_underrun_event(&mut last, t0 + throttle + Duration::from_millis(1), throttle, &events);
+        emit_beep_underrun_event(
+            &mut last,
+            t0 + throttle + Duration::from_millis(1),
+            throttle,
+            &events,
+        );
         assert_eq!(
             events.lock().unwrap().len(),
             2,
@@ -2670,14 +2700,11 @@ mod tests {
     fn test_init_outputs_dedicated_beep_ok_opens_second_stream() {
         let fb = FakeBuilder::default();
         let core = AudioCore::new();
-        core
-            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+        core.init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
             .unwrap();
         assert_eq!(
             core.beep_status(),
-            BeepOutputState::Dedicated {
-                actual_rate: 8000
-            }
+            BeepOutputState::Dedicated { actual_rate: 8000 }
         );
         let calls = fb.call_log();
         assert_eq!(calls.len(), 2);
@@ -2705,7 +2732,9 @@ mod tests {
         );
         assert_eq!(calls[1], ("beep".to_string(), AudioStreamKind::Beep));
         assert!(
-            !calls.iter().any(|(id, kind)| *kind == AudioStreamKind::Beep && id == "ltc"),
+            !calls
+                .iter()
+                .any(|(id, kind)| *kind == AudioStreamKind::Beep && id == "ltc"),
             "SD4: the LTC device id is never attempted as a beep target"
         );
     }
@@ -2714,8 +2743,7 @@ mod tests {
     fn test_init_outputs_beep_id_equal_to_ltc_id_is_shared_single_stream() {
         let fb = FakeBuilder::default();
         let core = AudioCore::new();
-        core
-            .init_outputs_with("ltc", Some("ltc"), 48000, 0, &fb)
+        core.init_outputs_with("ltc", Some("ltc"), 48000, 0, &fb)
             .unwrap();
         assert_eq!(core.beep_status(), BeepOutputState::SharedWithLtc);
         assert_eq!(
@@ -2729,11 +2757,9 @@ mod tests {
     fn test_play_beep_dedicated_uses_unit_actual_rate_and_self_starts() {
         let fb = FakeBuilder::default();
         let core = AudioCore::new();
-        core
-            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+        core.init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
             .unwrap();
-        core
-            .play_beep(1000.0, 0.01, 1.0, ChannelSel::Both)
+        core.play_beep(1000.0, 0.01, 1.0, ChannelSel::Both)
             .expect("dedicated beep must play");
         let drained = fb.drain_dedicated_beep();
         assert_eq!(
@@ -2749,8 +2775,7 @@ mod tests {
         let fb = FakeBuilder::default();
         let core = AudioCore::new();
         core.init_outputs_with("ltc", None, 48000, 0, &fb).unwrap();
-        core
-            .play_beep(1000.0, 0.01, 1.0, ChannelSel::Both)
+        core.play_beep(1000.0, 0.01, 1.0, ChannelSel::Both)
             .expect("shared beep must play");
         let drained = fb.drain_shared_beep();
         assert_eq!(
@@ -2764,8 +2789,7 @@ mod tests {
     fn test_play_beep_unavailable_is_err_no_fallback() {
         let fb = FakeBuilder::with_failure(true, false);
         let core = AudioCore::new();
-        core
-            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+        core.init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
             .unwrap();
         assert!(
             core.play_beep(1000.0, 0.01, 1.0, ChannelSel::Both).is_err(),
@@ -2788,8 +2812,7 @@ mod tests {
     fn test_init_beep_stream_replaces_dedicated_unit_without_touching_ltc() {
         let fb = FakeBuilder::default();
         let core = AudioCore::new();
-        core
-            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+        core.init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
             .unwrap();
         let calls_before = fb.call_log().len();
         let rate = core
@@ -2798,9 +2821,7 @@ mod tests {
         assert_eq!(rate, 8000);
         assert_eq!(
             core.beep_status(),
-            BeepOutputState::Dedicated {
-                actual_rate: 8000
-            }
+            BeepOutputState::Dedicated { actual_rate: 8000 }
         );
         let calls = fb.call_log();
         assert_eq!(
@@ -2814,8 +2835,7 @@ mod tests {
     fn test_close_beep_stream_flips_to_shared_and_drops_unit() {
         let fb = FakeBuilder::default();
         let core = AudioCore::new();
-        core
-            .init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
+        core.init_outputs_with("ltc", Some("beep"), 48000, 0, &fb)
             .unwrap();
         core.close_beep_stream();
         assert_eq!(core.beep_status(), BeepOutputState::SharedWithLtc);
@@ -2839,12 +2859,8 @@ mod tests {
         let fb = FakeBuilder::default();
         let core = AudioCore::new();
         core.init_outputs_with("ltc", None, 48000, 0, &fb).unwrap();
-        core
-            .play_beep(1000.0, 0.01, 1.0, ChannelSel::Both)
-            .unwrap();
-        core
-            .init_beep_stream_with("beep", 48000, 0, &fb)
-            .unwrap();
+        core.play_beep(1000.0, 0.01, 1.0, ChannelSel::Both).unwrap();
+        core.init_beep_stream_with("beep", 48000, 0, &fb).unwrap();
         let drained = fb.drain_shared_beep();
         assert_eq!(
             drained.len(),

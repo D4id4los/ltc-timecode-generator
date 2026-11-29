@@ -44,7 +44,7 @@ pub use ltc_encoder::{
 
 pub use audio_output::{
     default_output_stream_available, is_permanent_device_error, list_audio_devices,
-    suggest_sample_rate, AudioCore, SAMPLE_RATE_OPTIONS,
+    suggest_sample_rate, AudioCore, BeepOutputState, SAMPLE_RATE_OPTIONS,
 };
 
 // ── LTC decoder re-exports ────────────────────────────────────────────────

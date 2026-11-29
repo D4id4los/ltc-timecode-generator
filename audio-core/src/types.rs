@@ -60,15 +60,23 @@ pub enum AudioEvent {
     /// Legacy variant with no production emitter; kept for compatibility.
     StreamDied,
     /// Legacy variant with no production emitter; kept for compatibility.
-    StreamRecovering { attempt: u8 },
-    StreamDead { kind: AudioStreamKind },
+    StreamRecovering {
+        attempt: u8,
+    },
+    StreamDead {
+        kind: AudioStreamKind,
+    },
     RecoveryNeeded {
         kind: AudioStreamKind,
         reason: String,
     },
-    Underrun { kind: AudioStreamKind },
+    Underrun {
+        kind: AudioStreamKind,
+    },
     /// Emitted only by the LTC scheduler (always LTC-kind).
-    FramesDropped { total: u64 },
+    FramesDropped {
+        total: u64,
+    },
 }
 
 impl AudioEvent {
@@ -359,11 +367,7 @@ mod tests {
             (AudioEvent::FramesDropped { total: 3 }, Ltc),
         ];
         for (ev, kind) in events {
-            assert_eq!(
-                ev.stream_kind(),
-                kind,
-                "stream_kind wrong for {ev:?}"
-            );
+            assert_eq!(ev.stream_kind(), kind, "stream_kind wrong for {ev:?}");
         }
     }
 

@@ -1962,7 +1962,7 @@ fn spawn_engine_with_event_seam(queue: EventQueue) -> TestEngine {
             let seams = EngineSeams {
                 ffmpeg_caps: Box::new(fake_probe),
                 audio_events: Box::new(move |_core| queue.lock().unwrap().drain(..).collect()),
-                init_output: Box::new(|_, _, _, _| {
+                init_output: Box::new(|_, _, _, _, _| {
                     Err("test: audio init forced to fail".to_string())
                 }),
                 ..EngineSeams::default()
