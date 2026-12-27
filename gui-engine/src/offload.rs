@@ -798,13 +798,87 @@ const UDISKS_MOUNT_TIMEOUT: Duration = Duration::from_secs(15);
 /// mounted (so we shouldn't retry), or `Err` on failure.
 #[cfg(target_os = "linux")]
 fn udisks_mount(dev_path: &str) -> std::io::Result<Option<PathBuf>> {
-    udisks_mount_with(dev_path, &mut |args| {
-        let mut cmd = no_window_command("udisksctl");
-        cmd.args(args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        crate::subprocess::run_output_with_timeout(&mut cmd, UDISKS_MOUNT_TIMEOUT)
-    })
+    udisks_mount_with_retry(
+        dev_path,
+        &mut |args| {
+            let mut cmd = no_window_command("udisksctl");
+            cmd.args(args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            crate::subprocess::run_output_with_timeout(&mut cmd, UDISKS_MOUNT_TIMEOUT)
+        },
+        &mut || fs::read_to_string("/proc/mounts").unwrap_or_default(),
+        &mut std::thread::sleep,
+    )
+}
+
+/// Retry wrapper around [`udisks_mount_with`]: retries up to 3 times on
+/// `Err` or `Ok(None)` with 200 ms / 500 ms / 1 s backoff, re-reading
+/// `/proc/mounts` after each attempt so a mount completed by udisks or the
+/// desktop automounter counts as success.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn udisks_mount_with_retry(
+    dev_path: &str,
+    runner: &mut dyn FnMut(
+        &[String],
+    )
+        -> Result<std::process::Output, crate::subprocess::SubprocessFailure>,
+    read_mounts: &mut dyn FnMut() -> String,
+    sleep_fn: &mut dyn FnMut(Duration),
+) -> std::io::Result<Option<PathBuf>> {
+    const DELAYS: [Duration; 3] = [
+        Duration::from_millis(200),
+        Duration::from_millis(500),
+        Duration::from_secs(1),
+    ];
+    let needle = format!("{} ", dev_path);
+    let mut last_err: Option<std::io::Error> = None;
+
+    let total_attempts = DELAYS.len() + 1;
+    for attempt in 0..total_attempts {
+        match udisks_mount_with(dev_path, runner) {
+            Ok(Some(mp)) => return Ok(Some(mp)),
+            Ok(None) => {
+                if let Some(mp) = find_mount_for_device(&read_mounts(), &needle) {
+                    return Ok(Some(mp));
+                }
+            }
+            Err(e) => {
+                if let Some(mp) = find_mount_for_device(&read_mounts(), &needle) {
+                    return Ok(Some(mp));
+                }
+                last_err = Some(e);
+            }
+        }
+        if let Some(&delay) = DELAYS.get(attempt) {
+            sleep_fn(delay);
+        }
+    }
+    match last_err {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn find_mount_for_device(mounts_content: &str, needle: &str) -> Option<PathBuf> {
+    for line in mounts_content.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 2 && parts[0] == needle.trim_end() {
+            let bytes = decode_mount_field(parts[1]);
+            #[cfg(unix)]
+            {
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt;
+                return Some(PathBuf::from(OsStr::from_bytes(&bytes)));
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()));
+            }
+        }
+    }
+    None
 }
 
 /// Injectable-runner variant of [`udisks_mount`] for testability; also holds
@@ -956,7 +1030,7 @@ fn detect_cards_from_mounts(
     progress: Option<&ScanProgress>,
 ) -> Vec<SdCardInfo> {
     let user = whoami_fallback();
-    let (candidates, skipped) = mount_candidates(mounts_content, sys_root, &user);
+    let (candidates, skipped) = mount_candidates(mounts_content, sys_root, user.as_deref());
 
     info!(
         "Linux mount scan: {} candidate(s), {} skipped",
@@ -1018,11 +1092,36 @@ fn decode_mount_field(field: &str) -> Vec<u8> {
     out
 }
 
+/// Pure prefix for `/run/media/<user>/` mount matching; when `user` is `None`,
+/// accepts any `/run/media/<user>/` mount.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn user_media_prefix(user: Option<&str>) -> String {
+    match user {
+        Some(u) if !u.is_empty() => format!("/run/media/{}/", u),
+        _ => "/run/media/".to_string(),
+    }
+}
+
+/// Pure set-difference helper: returns mount paths in `after` not present in `before`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn new_mount_paths(before: &[PathBuf], after: &[PathBuf]) -> Vec<PathBuf> {
+    let seen: std::collections::HashSet<&Path> = before.iter().map(|p| p.as_path()).collect();
+    after
+        .iter()
+        .filter(|p| !seen.contains(p.as_path()))
+        .cloned()
+        .collect()
+}
+
 /// Pure filter chain over `/proc/mounts` content: keep real-device mounts
 /// under recognised media roots that look like removable cards. Returns the
 /// candidate mount points and the number of skipped lines.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn mount_candidates(mounts_content: &str, sys_root: &Path, user: &str) -> (Vec<PathBuf>, u32) {
+fn mount_candidates(
+    mounts_content: &str,
+    sys_root: &Path,
+    user: Option<&str>,
+) -> (Vec<PathBuf>, u32) {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut skipped = 0u32;
 
@@ -1064,7 +1163,8 @@ fn mount_candidates(mounts_content: &str, sys_root: &Path, user: &str) -> (Vec<P
             continue;
         }
         // Whitelist /run/media before checking the generic /run skip.
-        let in_user_run_media = mp.starts_with(format!("/run/media/{}", user));
+        let run_media_prefix = user_media_prefix(user);
+        let in_user_run_media = mp.starts_with(&run_media_prefix);
         if !in_user_run_media && mp.starts_with("/run") {
             skipped += 1;
             continue;
@@ -1073,7 +1173,10 @@ fn mount_candidates(mounts_content: &str, sys_root: &Path, user: &str) -> (Vec<P
         // Must be under a recognised media mount root.
         let in_media =
             mp.starts_with("/media") || mp.starts_with("/run/media") || mp.starts_with("/mnt");
-        let in_user_media = mp.starts_with(format!("/media/{}", user)) || in_user_run_media;
+        let in_user_media = user
+            .filter(|u| !u.is_empty())
+            .map(|u| mp.starts_with(format!("/media/{}/", u)) || in_user_run_media)
+            .unwrap_or(in_user_run_media);
         if !in_media && !in_user_media {
             skipped += 1;
             continue;
@@ -1190,7 +1293,16 @@ fn classify_mount(mount: &Path, _label_source: &Path, deadline: Instant) -> Opti
         selected_count: 0,
         selected_bytes: 0,
         issues: outcome.issues,
-        volume_dirty: None,
+        volume_dirty: {
+            #[cfg(target_os = "windows")]
+            {
+                volume_is_dirty(mount)
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                None
+            }
+        },
         identity: probe_card_identity(mount),
     })
 }
@@ -1888,15 +2000,85 @@ fn is_dev_removable(base_dev: &str, sys_root: &Path) -> bool {
 // ── Helper to get current username (used in mount detection) ────────────
 
 #[cfg(target_os = "linux")]
-fn whoami_fallback() -> String {
+fn whoami_fallback() -> Option<String> {
     std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "viktoria".to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LOGNAME").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            let mut cmd = no_window_command("id");
+            cmd.arg("-un");
+            crate::subprocess::run_output_with_timeout(&mut cmd, Duration::from_secs(2))
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
 }
 
-#[cfg(not(target_os = "linux"))]
-fn whoami_fallback() -> String {
-    String::new()
+// ── Windows dirty-volume query ──────────────────────────────────────────
+
+#[cfg(target_os = "windows")]
+fn volume_is_dirty(root: &Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::FSCTL_IS_VOLUME_DIRTY;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let wide: Vec<u16> = root
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut dirty_mask: u32 = 0;
+    let mut bytes_returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_IS_VOLUME_DIRTY,
+            std::ptr::null(),
+            0,
+            (&mut dirty_mask as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok != 0 {
+        Some(dirty_mask != 0)
+    } else {
+        None
+    }
+}
+
+/// Pure dirty-volume warning text for display in the UI.
+pub fn dirty_warning(volume_dirty: Option<bool>) -> Option<&'static str> {
+    if volume_dirty == Some(true) {
+        Some("Volume is flagged dirty — run chkdsk <drive>: /f before recording to it again")
+    } else {
+        None
+    }
 }
 
 // ── Job-wrapped functions (for use with spawn_job) ──────────────────────
@@ -4391,7 +4573,7 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
     fn mount_candidates_unescapes_octal_sequences() {
         let sys = make_mock_sys(&[], &["sdc"], &[], &["sdc1"]);
         let mounts = "/dev/sdc1 /run/media/viktoria/HP\\040Port\\040Rep vfat ro,nosuid,nodev 0 0\n";
-        let (cands, _skipped) = mount_candidates(mounts, sys.path(), "viktoria");
+        let (cands, _skipped) = mount_candidates(mounts, sys.path(), Some("viktoria"));
         assert_eq!(
             cands,
             vec![PathBuf::from("/run/media/viktoria/HP Port Rep")]
@@ -5270,5 +5452,64 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         assert_eq!(err, CopyError::VerifyFailed(VerifyFailure::Checksum));
         assert!(!dst_bad.exists());
         assert!(!dst_bad.with_extension("offload_tmp").exists());
+    }
+
+    #[test]
+    fn udisks_mount_with_retry_succeeds_after_transient_failures() {
+        let dir = TempDir::new().unwrap();
+        let mp = dir.path().join("CARD");
+        fs::create_dir(&mp).unwrap();
+        let mp_str = mp.to_string_lossy().to_string();
+
+        let mut calls = 0u8;
+        let mut runner = |_: &[String]| {
+            calls += 1;
+            if calls < 3 {
+                Ok(fake_output(1, "", "busy"))
+            } else {
+                Ok(fake_output(
+                    0,
+                    &format!("Mounted /dev/sdb1 at {}\n", mp_str),
+                    "",
+                ))
+            }
+        };
+        let mut sleeps = Vec::new();
+        let mut read_mounts = || String::new();
+        let mut sleep_fn = |d: Duration| sleeps.push(d);
+
+        let res =
+            udisks_mount_with_retry("/dev/sdb1", &mut runner, &mut read_mounts, &mut sleep_fn);
+        assert_eq!(res.unwrap(), Some(mp));
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps.len(), 2);
+    }
+
+    #[test]
+    fn new_mount_paths_returns_only_new_mounts() {
+        let before = vec![PathBuf::from("/mnt/a"), PathBuf::from("/mnt/b")];
+        let after = vec![
+            PathBuf::from("/mnt/a"),
+            PathBuf::from("/mnt/b"),
+            PathBuf::from("/mnt/c"),
+        ];
+        assert_eq!(
+            new_mount_paths(&before, &after),
+            vec![PathBuf::from("/mnt/c")]
+        );
+    }
+
+    #[test]
+    fn user_media_prefix_handles_some_and_none() {
+        assert_eq!(user_media_prefix(Some("alice")), "/run/media/alice/");
+        assert_eq!(user_media_prefix(Some("")), "/run/media/");
+        assert_eq!(user_media_prefix(None), "/run/media/");
+    }
+
+    #[test]
+    fn dirty_warning_only_fires_when_some_true() {
+        assert!(dirty_warning(None).is_none());
+        assert!(dirty_warning(Some(false)).is_none());
+        assert!(dirty_warning(Some(true)).is_some());
     }
 }
