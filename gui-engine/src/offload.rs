@@ -11,6 +11,7 @@ use log::{debug, info, warn};
 
 use crate::device_name;
 pub use crate::device_name::DeviceNameSource;
+#[cfg(target_os = "linux")]
 use crate::subprocess::no_window_command;
 
 /// Extract drive letters from a `GetLogicalDrives` bitmask (bit 0 = 'A').
@@ -2016,38 +2017,27 @@ fn whoami_fallback() -> Option<String> {
         })
 }
 
+#[cfg(not(target_os = "linux"))]
+fn whoami_fallback() -> Option<String> {
+    None
+}
+
 // ── Windows dirty-volume query ──────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
 fn volume_is_dirty(root: &Path) -> Option<bool> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_EXISTING,
-    };
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
     use windows_sys::Win32::System::Ioctl::FSCTL_IS_VOLUME_DIRTY;
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
-    let wide: Vec<u16> = root
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(root)
+        .ok()?;
+    let handle = file.as_raw_handle();
     let mut dirty_mask: u32 = 0;
     let mut bytes_returned: u32 = 0;
     let ok = unsafe {
@@ -2062,9 +2052,6 @@ fn volume_is_dirty(root: &Path) -> Option<bool> {
             std::ptr::null_mut(),
         )
     };
-    unsafe {
-        CloseHandle(handle);
-    }
     if ok != 0 {
         Some(dirty_mask != 0)
     } else {

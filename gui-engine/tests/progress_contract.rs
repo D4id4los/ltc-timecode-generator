@@ -275,8 +275,7 @@ fn offload_copy_retry_keeps_progress_monotonic() {
             return Err(CopyError::Transient("busy".to_string()));
         }
         on_progress(250);
-        std::fs::copy(src, dst)
-            .map_err(|e| CopyError::Io(format!("fake copy write: {e}")))?;
+        std::fs::copy(src, dst).map_err(|e| CopyError::Io(format!("fake copy write: {e}")))?;
         on_progress(400);
         Ok(())
     };
