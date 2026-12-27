@@ -374,15 +374,28 @@ pub struct OffloadDeviceTotals {
     pub bytes_total: u64,
 }
 
+/// One file-level failure recorded during an offload copy run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffloadFileFailure {
+    pub device: String,
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub error: CopyError,
+}
+
 /// Outcome summary of the most recent offload run, composed by the engine
 /// when the copy job finishes. Distinguishes full success from partial
-/// (per-device failures) and from user cancellation.
+/// (per-device / per-file failures) and from user cancellation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OffloadRunSummary {
     /// Devices whose files were fully copied and verified.
     pub completed_devices: Vec<String>,
     /// Devices that failed mid-copy (named, in plan order).
     pub failed_devices: Vec<String>,
+    /// Individual files that failed to copy or verify.
+    pub failures: Vec<OffloadFileFailure>,
+    /// Non-fatal warnings collected during the run (e.g. incomplete scan, renamed destination).
+    pub warnings: Vec<String>,
     /// True when the run ended because the user cancelled it.
     pub cancelled: bool,
 }
@@ -1730,6 +1743,7 @@ pub fn run_offload_copy_job_with(
     if grand_total == 0 || device_names.is_empty() {
         return Ok(JobFinal::OffloadCopy {
             completed_devices: Vec::new(),
+            failures: Vec::new(),
         });
     }
 
@@ -1737,6 +1751,7 @@ pub fn run_offload_copy_job_with(
     ctx.progress.grow_to(dev_count);
 
     let mut completed: Vec<String> = Vec::new();
+    let mut failures: Vec<OffloadFileFailure> = Vec::new();
     let mut speed_meter = crate::job::SpeedMeter::new();
     let mut cumulative_bytes: u64 = 0;
 
@@ -1837,14 +1852,40 @@ pub fn run_offload_copy_job_with(
                             item.dst.display(),
                             reason
                         );
-                        let msg = format!("Verify failed: {}", item.dst.display());
+                        let err = CopyError::VerifyFailed(VerifyFailure::Io(reason));
+                        failures.push(OffloadFileFailure {
+                            device: name.clone(),
+                            src: item.src.clone(),
+                            dst: item.dst.clone(),
+                            error: err.clone(),
+                        });
                         dev_unit.set_state(UnitState::Failed);
-                        dev_unit.set_message(msg);
+                        dev_unit.set_message(format!("Verify failed: {}", item.dst.display()));
                         dev_ok = false;
-                        break;
+                        continue;
                     }
                 }
                 Err(CopyError::Cancelled) => {
+                    dev_ok = false;
+                    break;
+                }
+                Err(err @ (CopyError::CardGone(_) | CopyError::CardSwapped(_))) => {
+                    warn!(
+                        "Offload device '{}' [{}/{}] card unavailable ('{}'): {}",
+                        name,
+                        item_idx + 1,
+                        dev_total,
+                        item.src.display(),
+                        err
+                    );
+                    failures.push(OffloadFileFailure {
+                        device: name.clone(),
+                        src: item.src.clone(),
+                        dst: item.dst.clone(),
+                        error: err.clone(),
+                    });
+                    dev_unit.set_state(UnitState::Failed);
+                    dev_unit.set_message(err.user_message());
                     dev_ok = false;
                     break;
                 }
@@ -1858,10 +1899,16 @@ pub fn run_offload_copy_job_with(
                         item.dst.display(),
                         err
                     );
+                    failures.push(OffloadFileFailure {
+                        device: name.clone(),
+                        src: item.src.clone(),
+                        dst: item.dst.clone(),
+                        error: err.clone(),
+                    });
                     dev_unit.set_state(UnitState::Failed);
                     dev_unit.set_message(format!("Copy error: {}", err.user_message()));
                     dev_ok = false;
-                    break;
+                    continue;
                 }
             }
         }
@@ -1883,6 +1930,7 @@ pub fn run_offload_copy_job_with(
 
     Ok(JobFinal::OffloadCopy {
         completed_devices: completed,
+        failures,
     })
 }
 
@@ -3937,5 +3985,59 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
                 "row ({op:?}, {raw:?}, {kind:?}, {platform:?}, {source_avail}) expected {expected}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn per_file_failure_continues_and_records_missing_sources() {
+        let dir = TempDir::new().unwrap();
+        let missing1 = dir.path().join("missing1.wav");
+        let missing2 = dir.path().join("missing2.wav");
+        let good = dir.path().join("good.wav");
+        fs::write(&good, b"good bytes").unwrap();
+
+        let out = dir.path().join("out");
+        let plans = vec![vec![
+            CopyPlanItem {
+                src: missing1,
+                dst: out.join("missing1.wav"),
+                size: 10,
+            },
+            CopyPlanItem {
+                src: missing2,
+                dst: out.join("missing2.wav"),
+                size: 10,
+            },
+            CopyPlanItem {
+                src: good.clone(),
+                dst: out.join("good.wav"),
+                size: 10,
+            },
+        ]];
+
+        let (ctx, _rx) = test_job_context();
+        let res = run_offload_copy_job_with(
+            &ctx,
+            plans,
+            vec!["CAM".to_string()],
+            out.clone(),
+            &mut copy_file,
+        );
+        let completed = match res.expect("job should return Ok even with per-file failures") {
+            JobFinal::OffloadCopy {
+                completed_devices,
+                failures,
+            } => {
+                assert!(completed_devices.is_empty());
+                assert_eq!(failures.len(), 2);
+                assert!(matches!(failures[0].error, CopyError::SourceMissing(_)));
+                assert!(matches!(failures[1].error, CopyError::SourceMissing(_)));
+                completed_devices
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        };
+        assert!(completed.is_empty());
+        assert_eq!(fs::read(out.join("good.wav")).unwrap(), b"good bytes");
+        let units = ctx.progress.snapshot().units;
+        assert_eq!(units[0].state, UnitState::Failed);
     }
 }

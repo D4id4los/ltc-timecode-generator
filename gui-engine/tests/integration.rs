@@ -1422,6 +1422,7 @@ fn two_run_stall_runner(device: &str) -> OffloadCopyFn {
             if run.swap(1, std::sync::atomic::Ordering::SeqCst) == 0 {
                 return Ok(JobFinal::OffloadCopy {
                     completed_devices: vec![device.clone()],
+                    failures: Vec::new(),
                 });
             }
             // Second run: stall mid-copy until cancelled.

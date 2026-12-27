@@ -2513,7 +2513,7 @@ fn on_duration_probe_finished(els: &mut EngineLoopState, outcome: JobOutcome, pa
 
 fn on_offload_copy_finished(els: &mut EngineLoopState, outcome: JobOutcome, payload: JobFinal) {
     let cancelled = matches!(outcome, JobOutcome::Cancelled { .. });
-    let (completed_devices, failed_devices, cancelled) = {
+    let (completed_devices, failed_devices, cancelled, payload_failures) = {
         let status = match els.current.jobs.get_mut(&JobKind::OffloadCopy) {
             Some(status) => status,
             None => return,
@@ -2534,11 +2534,14 @@ fn on_offload_copy_finished(els: &mut EngineLoopState, outcome: JobOutcome, payl
             .filter(|u| u.state == job::UnitState::Failed)
             .map(|u| u.label.clone())
             .collect();
-        let completed = match &payload {
-            JobFinal::OffloadCopy { completed_devices } if !cancelled => completed_devices.clone(),
-            _ => completed_from_units,
+        let (completed, payload_failures) = match &payload {
+            JobFinal::OffloadCopy {
+                completed_devices,
+                failures,
+            } if !cancelled => (completed_devices.clone(), failures.clone()),
+            _ => (completed_from_units, Vec::new()),
         };
-        (completed, failed, cancelled)
+        (completed, failed, cancelled, payload_failures)
     };
 
     for name in &completed_devices {
@@ -2549,6 +2552,8 @@ fn on_offload_copy_finished(els: &mut EngineLoopState, outcome: JobOutcome, payl
     els.current.offload.run_summary = Some(crate::offload::OffloadRunSummary {
         completed_devices: completed_devices.clone(),
         failed_devices,
+        failures: payload_failures,
+        warnings: Vec::new(),
         cancelled,
     });
 
@@ -7711,6 +7716,7 @@ mod tests {
             succeeded(),
             JobFinal::OffloadCopy {
                 completed_devices: vec!["CAM-A".to_string()],
+                failures: Vec::new(),
             },
         );
         // Duplicate arrival of the same device name must not double-push.
@@ -7719,6 +7725,7 @@ mod tests {
             succeeded(),
             JobFinal::OffloadCopy {
                 completed_devices: vec!["CAM-A".to_string()],
+                failures: Vec::new(),
             },
         );
 
@@ -7747,6 +7754,7 @@ mod tests {
             succeeded(),
             JobFinal::OffloadCopy {
                 completed_devices: vec![],
+                failures: Vec::new(),
             },
         );
 
@@ -7769,6 +7777,7 @@ mod tests {
             JobOutcome::Cancelled { log: String::new() },
             JobFinal::OffloadCopy {
                 completed_devices: vec!["CAM-A".to_string()],
+                failures: Vec::new(),
             },
         );
 

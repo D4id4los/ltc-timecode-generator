@@ -518,6 +518,37 @@ fn render_progress(ui: &mut Ui, state: &mut AppState) {
                 .color(colors.error_red),
         );
     }
+
+    // Per-file failure list (red).
+    if let Some(ref summary) = off.run_summary {
+        let failure_lines = failed_file_lines(&summary.failures);
+        if !failure_lines.is_empty() {
+            ui.add_space(4.0);
+            for line in failure_lines {
+                ui.label(
+                    text(ui, format!("  ✖ {}", line))
+                        .style(TextStyle::MonoValue, &colors)
+                        .color(colors.error_red),
+                );
+            }
+        }
+    }
+}
+
+/// Pure list-builder for per-file offload failures: each entry pairs the
+/// filename with `error.user_message()`.
+fn failed_file_lines(failures: &[gui_engine::offload::OffloadFileFailure]) -> Vec<String> {
+    failures
+        .iter()
+        .map(|f| {
+            let name = f
+                .src
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| f.src.display().to_string());
+            format!("{} ({}): {}", name, f.device, f.error.user_message())
+        })
+        .collect()
 }
 
 /// Overall copy progress bar + speed / byte-totals line.
@@ -877,5 +908,27 @@ mod tests {
         u.message = "No files selected".to_string();
         // test-lint: allow(text-pin): pass-through of unit.message is the contract
         assert_eq!(device_detail_text(&u), Some("No files selected"));
+    }
+
+    #[test]
+    fn failed_file_lines_formats_count_and_user_messages() {
+        let failures = vec![
+            gui_engine::offload::OffloadFileFailure {
+                device: "CAM_A".to_string(),
+                src: PathBuf::from("/mnt/card/C0001.MP4"),
+                dst: PathBuf::from("/out/CAM_A/C0001.MP4"),
+                error: gui_engine::offload::CopyError::SourceMissing("missing".to_string()),
+            },
+            gui_engine::offload::OffloadFileFailure {
+                device: "CAM_B".to_string(),
+                src: PathBuf::from("/mnt/card/C0002.MP4"),
+                dst: PathBuf::from("/out/CAM_B/C0002.MP4"),
+                error: gui_engine::offload::CopyError::CardGone("gone".to_string()),
+            },
+        ];
+        let lines = failed_file_lines(&failures);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("C0001.MP4 (CAM_A): "));
+        assert!(lines[1].starts_with("C0002.MP4 (CAM_B): "));
     }
 }

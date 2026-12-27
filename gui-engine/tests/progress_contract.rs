@@ -236,7 +236,7 @@ fn offload_copy_reports_byte_granular_monotonic_progress() {
     .expect("copy job must succeed");
     assert!(dst.exists());
     assert!(
-        matches!(result, JobFinal::OffloadCopy { ref completed_devices } if completed_devices == &vec!["DEV".to_string()]),
+        matches!(result, JobFinal::OffloadCopy { ref completed_devices, .. } if completed_devices == &vec!["DEV".to_string()]),
         "copy job must complete its device"
     );
 

@@ -180,6 +180,7 @@ fn fake_copy_runner(device: &str) -> OffloadCopyFn {
     Arc::new(move |_ctx, _plans, _names, _dest| {
         Ok(JobFinal::OffloadCopy {
             completed_devices: vec![device.clone()],
+            failures: Vec::new(),
         })
     })
 }
