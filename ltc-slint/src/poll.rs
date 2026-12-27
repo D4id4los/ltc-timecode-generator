@@ -11,7 +11,7 @@ use gui_engine::state::AppStateSnapshot;
 use gui_engine::timecode;
 #[cfg(test)]
 use gui_engine::AudioStreamKind;
-use gui_engine::{ArcSwap, AudioEvent, ChannelSel, SAMPLE_RATE_OPTIONS};
+use gui_engine::{ArcSwap, AudioEvent, ChannelSel, FaultAlert, SAMPLE_RATE_OPTIONS};
 use gui_engine::{JobKind, JobPhase, UnitState};
 use log::info;
 use slint::{ModelRc, SharedString, VecModel};
@@ -19,7 +19,7 @@ use slint::{ModelRc, SharedString, VecModel};
 use crate::shadows::Shadows;
 use crate::timecode_helpers::set_tc_segments;
 use crate::toast::{push_toast, ToastItem};
-use crate::{AppColors, AppWindow, FileGroupInfo, LogEntry};
+use crate::{AlertData, AppColors, AppWindow, FileGroupInfo, LogEntry};
 use slint::ComponentHandle;
 use slint::Global;
 
@@ -347,6 +347,46 @@ fn audio_event_to_notification(event: &AudioEvent) -> (String, &'static str) {
     }
 }
 
+/// Alert-bar rows from the engine's fault alerts. Ids narrow to the Slint
+/// `int` range (`i32::MAX` clamp — ids start at 1, so the clamp is a
+/// safety net); `count` carries `occurrences` for the `×N` tag.
+fn alert_model(alerts: &[FaultAlert]) -> Vec<AlertData> {
+    alerts
+        .iter()
+        .map(|a| AlertData {
+            id: i32::try_from(a.id).unwrap_or(i32::MAX),
+            summary: SharedString::from(a.summary.clone()),
+            count: i32::try_from(a.occurrences).unwrap_or(i32::MAX),
+        })
+        .collect()
+}
+
+/// Identity of the alert model: the model is pushed only when this key
+/// changes. Length plus id sum plus occurrences sum — ids start at 1 and
+/// never repeat in a session, so a raise moves it through the new id (or
+/// the grown occurrences of an aggregated fault) and a dismissal through
+/// the removed id.
+fn alert_key(alerts: &[FaultAlert]) -> u64 {
+    alerts.iter().map(|a| a.id).sum::<u64>()
+        + alerts.iter().map(|a| a.occurrences).sum::<u64>()
+        + alerts.len() as u64
+}
+
+/// Drain the audio-event mailbox: the events pending right now, plus
+/// `true` when the engine's sender half is gone (the engine thread ended).
+fn collect_audio_events(
+    event_rx: &std::sync::mpsc::Receiver<AudioEvent>,
+) -> (Vec<AudioEvent>, bool) {
+    let mut events = Vec::new();
+    loop {
+        match event_rx.try_recv() {
+            Ok(event) => events.push(event),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return (events, false),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return (events, true),
+        }
+    }
+}
+
 // ── Poll context ────────────────────────────────────────────────────────
 // Everything the tick closure captures, packaged so `setup_poll_timer`
 // takes exactly two parameters.
@@ -365,6 +405,8 @@ pub(crate) struct PollContext {
     /// Last `clapper.clap_seq` the GUI animated (seeded from the snapshot so
     /// a mid-session start does not fire for an old clap).
     pub(crate) last_clap_seq: Arc<Mutex<u64>>,
+    /// Last `alert_key` pushed into the fault-alert bar model.
+    pub(crate) last_alert_key: Arc<Mutex<u64>>,
 }
 
 // ── Per-tick sync functions ─────────────────────────────────────────────
@@ -909,10 +951,28 @@ fn drain_audio_events(
     ui: &AppWindow,
 ) {
     // 29. Process events into toasts — drained from the
-    // audio-event channel, not the snapshot (one-shot mailbox).
-    while let Ok(event) = event_rx.try_recv() {
-        let (msg, typ) = audio_event_to_notification(&event);
+    // audio-event channel, not the snapshot (one-shot mailbox). A
+    // disconnected channel means the engine thread ended: set the
+    // GUI-local engine-stopped banner (a normal close never reads the
+    // channel, so no false banner there).
+    let (events, disconnected) = collect_audio_events(event_rx);
+    if disconnected {
+        ui.set_engine_stopped(true);
+    }
+    for event in &events {
+        let (msg, typ) = audio_event_to_notification(event);
         push_toast(toasts, next_toast_id, ui, &msg, typ);
+    }
+}
+
+fn sync_alerts(ui: &AppWindow, s: &AppStateSnapshot, last_alert_key: &Mutex<u64>) {
+    // 33. Fault alerts (only rebuild if the alert key changed)
+    let key = alert_key(&s.alerts);
+    let mut last = last_alert_key.lock().unwrap();
+    if key != *last {
+        let model = alert_model(&s.alerts);
+        ui.set_alerts(ModelRc::new(VecModel::<AlertData>::from(model)));
+        *last = key;
     }
 }
 
@@ -1010,6 +1070,7 @@ pub fn setup_poll_timer(ui: &AppWindow, ctx: PollContext) {
         last_log_count,
         last_device_key,
         last_clap_seq,
+        last_alert_key,
     } = ctx;
 
     let ui_weak = ui.as_weak();
@@ -1050,9 +1111,10 @@ pub fn setup_poll_timer(ui: &AppWindow, ctx: PollContext) {
             sync_conversion_status(&ui, &s);
             sync_clapper_logs(&ui, &s, &last_log_count);
             sync_device_names(&ui, &s, &last_device_key);
-            drain_audio_events(&event_rx, &toasts, &next_toast_id, &ui);
             sync_debug_log(&ui, &log_buffer, &last_debug_log_count);
             sync_offload(&ui, &s, applied_seq, now, &mut sh);
+            sync_alerts(&ui, &s, &last_alert_key);
+            drain_audio_events(&event_rx, &toasts, &next_toast_id, &ui);
 
             // 32. Perf diagnostics
             let poll_elapsed = poll_start.elapsed();
@@ -1461,5 +1523,71 @@ mod tests {
         });
         assert_eq!(sev, "error");
         assert_eq!(msg, "x");
+    }
+
+    fn alert(id: u64, occurrences: u64) -> gui_engine::FaultAlert {
+        gui_engine::FaultAlert {
+            id,
+            kind: gui_engine::FaultKind::JobPanic {
+                job: gui_engine::JobKind::Conversion,
+            },
+            summary: format!("summary {id}"),
+            detail: "detail".into(),
+            first_seen: std::time::SystemTime::UNIX_EPOCH,
+            occurrences,
+        }
+    }
+
+    #[test]
+    fn alert_model_carries_id_summary_and_count() {
+        let model = alert_model(&[alert(1, 1), alert(2, 3)]);
+        assert_eq!(model.len(), 2);
+        assert_eq!(model[0].id, 1);
+        assert_eq!(model[0].summary.as_str(), "summary 1");
+        assert_eq!(model[0].count, 1);
+        assert_eq!(model[1].id, 2);
+        assert_eq!(model[1].summary.as_str(), "summary 2");
+        assert_eq!(model[1].count, 3);
+        // Ids narrow to the Slint int range (ids start at 1, so the clamp
+        // is a safety net, not a reachable case).
+        let clamped = alert_model(&[alert(u64::MAX, 1)]);
+        assert_eq!(clamped[0].id, i32::MAX);
+    }
+
+    #[test]
+    fn alert_key_changes_when_alerts_change() {
+        let empty = alert_key(&[]);
+        let first = alert_key(&[alert(1, 1)]);
+        let second = alert_key(&[alert(2, 1)]);
+        let both = alert_key(&[alert(1, 1), alert(2, 1)]);
+        assert_eq!(alert_key(&[]), empty);
+        assert_eq!(alert_key(&[alert(1, 1)]), first);
+        assert_ne!(first, empty);
+        assert_ne!(first, second);
+        assert_ne!(first, both);
+        assert_ne!(second, both);
+        // A repeated fault aggregates into the existing alert (occurrences
+        // grow, no id is added): the ×N tag must still reach the bar, so
+        // the key follows occurrences too.
+        assert_ne!(alert_key(&[alert(1, 2)]), first);
+    }
+
+    #[test]
+    fn drain_reports_disconnected_channel() {
+        let (tx, rx) = std::sync::mpsc::channel::<AudioEvent>();
+        let (events, disconnected) = collect_audio_events(&rx);
+        assert!(events.is_empty());
+        assert!(!disconnected);
+        tx.send(AudioEvent::Underrun {
+            kind: AudioStreamKind::Ltc,
+        })
+        .unwrap();
+        let (events, disconnected) = collect_audio_events(&rx);
+        assert_eq!(events.len(), 1);
+        assert!(!disconnected);
+        drop(tx);
+        let (events, disconnected) = collect_audio_events(&rx);
+        assert!(events.is_empty());
+        assert!(disconnected);
     }
 }

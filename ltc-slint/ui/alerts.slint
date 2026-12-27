@@ -1,0 +1,229 @@
+// Fault-report overlays (fault-reporting plan, phase 4): the alert bar at
+// the top edge and the centred report dialog with its semi-transparent
+// backdrop. Both are absolutely positioned overlays instantiated by
+// app.slint, in the style of the debug-log overlay there.
+
+import { AppColors } from "./theme.slint";
+import { AlertData } from "./types.slint";
+import { ScrollView, TextEdit } from "std-widgets.slint";
+
+// Small text button sized to its label (bar rows, dialog actions, the
+// debug-log header's "Copy diagnostics…" entry).
+component OverlayButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    callback clicked;
+
+    min-height: 24px;
+    border-radius: 4px;
+    background: root.primary ? AppColors.accent : AppColors.nested-bg;
+    border-width: 1px;
+    border-color: root.primary ? AppColors.accent : AppColors.border-main;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        Text {
+            text: root.label;
+            color: root.primary ? white : AppColors.text-title;
+            font-size: 10px;
+            font-weight: 600;
+        }
+    }
+    TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// One bar row: ⚠ icon, wrapping summary (with the ×N tag for repeated
+// faults), then the three per-row actions. `alert-id == -1` is the
+// engine-stopped row (no engine is left to receive commands).
+component AlertRow inherits Rectangle {
+    in property <int> alert-id;
+    in property <string> summary;
+    callback copy-bug-report(int);
+    callback open-report-details(int);
+    callback dismiss-alert(int);
+
+    HorizontalLayout {
+        spacing: 8px;
+        padding-top: 3px;
+        padding-bottom: 3px;
+        Text {
+            text: "⚠";
+            color: AppColors.red;
+            font-size: 13px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.summary;
+            color: AppColors.text-title;
+            font-size: 11px;
+            font-weight: 600;
+            wrap: word-wrap;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0;
+        }
+        OverlayButton {
+            label: "Copy bug report to clipboard";
+            primary: true;
+            clicked => { root.copy-bug-report(root.alert-id); }
+        }
+        OverlayButton {
+            label: "Add details…";
+            clicked => { root.open-report-details(root.alert-id); }
+        }
+        OverlayButton {
+            label: "Dismiss";
+            clicked => { root.dismiss-alert(root.alert-id); }
+        }
+    }
+}
+
+export component AlertsBar inherits Rectangle {
+    in property <[AlertData]> alerts;
+    in property <bool> engine-stopped;
+    in property <bool> engine-stopped-dismissed;
+    callback copy-bug-report(int);
+    callback open-report-details(int);
+    callback dismiss-alert(int);
+    callback dismiss-all-alerts;
+
+    // Rows the bar shows: one per engine alert, then the engine-stopped row.
+    property <int> row-count: root.alerts.length
+        + (root.engine-stopped && !root.engine-stopped-dismissed ? 1 : 0);
+
+    background: AppColors.card-bg;
+    border-width: 1px;
+    border-color: AppColors.red;
+    VerticalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 4px;
+        for alert in root.alerts : AlertRow {
+            alert-id: alert.id;
+            summary: alert.count > 1 ? alert.summary + " ×" + alert.count : alert.summary;
+            copy-bug-report(id) => { root.copy-bug-report(id); }
+            open-report-details(id) => { root.open-report-details(id); }
+            dismiss-alert(id) => { root.dismiss-alert(id); }
+        }
+        if (root.engine-stopped && !root.engine-stopped-dismissed) : AlertRow {
+            alert-id: -1;
+            summary: "The app's engine stopped unexpectedly. Please copy a bug report.";
+            copy-bug-report(id) => { root.copy-bug-report(id); }
+            open-report-details(id) => { root.open-report-details(id); }
+            dismiss-alert(id) => { root.dismiss-alert(id); }
+        }
+        if (root.row-count > 1) : HorizontalLayout {
+            padding-top: 2px;
+            padding-bottom: 2px;
+            alignment: end;
+            OverlayButton {
+                label: "Dismiss all";
+                clicked => { root.dismiss-all-alerts(); }
+            }
+        }
+    }
+}
+
+export component ReportDialog inherits Rectangle {
+    in property <string> report-title;
+    in property <string> report-text;
+    in-out property <string> report-note;
+    callback confirm-copy-report;
+    callback cancel-report-dialog;
+
+    // Full-window overlay: the backdrop swallows clicks so the dialog is
+    // modal, in the style of the flash overlay in app.slint.
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    background: #00000066;
+    TouchArea { }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 560px;
+        height: 440px;
+        background: AppColors.card-bg;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: AppColors.border-main;
+        clip: true;
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+            Text {
+                text: root.report-title;
+                color: AppColors.text-title;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            Text {
+                text: "The text below is exactly what will be copied. File and session names are visible in it; home folders are redacted.";
+                color: AppColors.text-muted;
+                font-size: 10px;
+                wrap: word-wrap;
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                border-radius: 4px;
+                background: AppColors.nested-bg;
+                border-width: 1px;
+                border-color: AppColors.border-main;
+                clip: true;
+                ScrollView {
+                    VerticalLayout {
+                        padding: 6px;
+                        Text {
+                            text: root.report-text;
+                            color: AppColors.text-main;
+                            font-size: 9px;
+                            font-family: "monospace";
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+            Text {
+                text: "What were you doing when this happened?";
+                color: AppColors.text-muted;
+                font-size: 10px;
+            }
+            Rectangle {
+                height: 60px;
+                border-radius: 4px;
+                background: AppColors.nested-bg;
+                border-width: 1px;
+                border-color: AppColors.border-main;
+                clip: true;
+                TextEdit {
+                    x: 6px;
+                    y: 4px;
+                    width: parent.width - 12px;
+                    height: parent.height - 8px;
+                    text <=> root.report-note;
+                    wrap: word-wrap;
+                    font-size: 11px;
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                OverlayButton {
+                    label: "Copy to clipboard";
+                    primary: true;
+                    clicked => { root.confirm-copy-report(); }
+                }
+                OverlayButton {
+                    label: "Close";
+                    clicked => { root.cancel-report-dialog(); }
+                }
+            }
+        }
+    }
+}

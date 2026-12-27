@@ -1,12 +1,13 @@
 import { AppColors } from "./theme.slint";
 export { AppColors } from "./theme.slint";
-import { LogEntry, FrameRateOption, ToastData, FileGroupInfo, OffloadCardInfo, OffloadDeviceStatus } from "./types.slint";
+import { LogEntry, FrameRateOption, ToastData, FileGroupInfo, OffloadCardInfo, OffloadDeviceStatus, AlertData } from "./types.slint";
 import { ClockSection } from "./clock.slint";
 import { ClapperSection } from "./clapper.slint";
 import { SettingsSection } from "./settings.slint";
 import { StatusBar } from "./status.slint";
 import { ConverterSection } from "./converter.slint";
 import { OffloadSection } from "./offload.slint";
+import { AlertsBar, ReportDialog } from "./alerts.slint";
 import { ScrollView } from "std-widgets.slint";
 
 export component AppWindow inherits Window {
@@ -99,6 +100,15 @@ export component AppWindow inherits Window {
     // ── Debug log ──
     in-out property <bool> show-debug-log: false;
     in-out property <[string]> debug-log-entries: [];
+
+    // ── Fault alerts (engine-owned list + GUI-local engine-stopped banner) ──
+    in-out property <[AlertData]> alerts: [];
+    in-out property <bool> engine-stopped: false;
+    in-out property <bool> engine-stopped-dismissed: false;
+    in-out property <bool> show-report-dialog: false;
+    in-out property <string> report-title: "";
+    in-out property <string> report-text: "";
+    in-out property <string> report-note: "";
 
     // ── Converter properties ──
     in-out property <bool> conv-has-ffmpeg: false;
@@ -266,6 +276,15 @@ export component AppWindow inherits Window {
     // ── Debug log ──
     callback toggle-debug-log;
     callback clear-debug-log;
+
+    // ── Fault alerts ──
+    callback copy-bug-report(int);
+    callback open-report-details(int);
+    callback dismiss-alert(int);
+    callback dismiss-all-alerts;
+    callback confirm-copy-report;
+    callback cancel-report-dialog;
+    callback copy-diagnostics;
 
     // ── Keyboard shortcuts ──
     FocusScope {
@@ -912,6 +931,20 @@ export component AppWindow inherits Window {
             }
         }
 
+        // Fault alert bar overlay (outside layout, absolute positioning)
+        if (root.alerts.length > 0 || (root.engine-stopped && !root.engine-stopped-dismissed)) : AlertsBar {
+            x: 0;
+            y: 0;
+            width: 100%;
+            alerts: root.alerts;
+            engine-stopped: root.engine-stopped;
+            engine-stopped-dismissed: root.engine-stopped-dismissed;
+            copy-bug-report(id) => { root.copy-bug-report(id); }
+            open-report-details(id) => { root.open-report-details(id); }
+            dismiss-alert(id) => { root.dismiss-alert(id); }
+            dismiss-all-alerts => { root.dismiss-all-alerts(); }
+        }
+
         // Debug log window overlay (outside layout, absolute positioning)
         if (root.show-debug-log) : Rectangle {
             x: parent.width - 420px;
@@ -934,6 +967,24 @@ export component AppWindow inherits Window {
                         font-size: 12px;
                         font-weight: 700;
                         horizontal-stretch: 1;
+                    }
+                    Rectangle {
+                        min-height: 22px;
+                        border-radius: 4px;
+                        background: AppColors.nested-bg;
+                        border-width: 1px;
+                        border-color: AppColors.border-main;
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            Text {
+                                text: "Copy diagnostics…";
+                                color: AppColors.text-muted;
+                                font-size: 10px;
+                                font-weight: 600;
+                            }
+                        }
+                        TouchArea { clicked => { root.copy-diagnostics(); } }
                     }
                     Rectangle {
                         width: 50px; height: 22px;
@@ -987,6 +1038,16 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+        }
+
+        // Report dialog overlay (outside layout, absolute positioning; last
+        // so it renders above the debug-log window it can be opened from)
+        if (root.show-report-dialog) : ReportDialog {
+            report-title: root.report-title;
+            report-text: root.report-text;
+            report-note <=> root.report-note;
+            confirm-copy-report => { root.confirm-copy-report(); }
+            cancel-report-dialog => { root.cancel-report-dialog(); }
         }
     }
 }

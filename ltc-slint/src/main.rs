@@ -1465,6 +1465,7 @@ fn _run_gui(
             // Seeded from the snapshot so a mid-session GUI start does not
             // fire for an old clap.
             last_clap_seq: Arc::new(Mutex::new(initial_clap_seq)),
+            last_alert_key: Arc::new(Mutex::new(0)),
         },
     );
 
