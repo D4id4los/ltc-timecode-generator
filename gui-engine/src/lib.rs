@@ -5,6 +5,7 @@ pub mod clip_probe;
 pub mod command;
 pub mod config;
 pub mod converter;
+pub mod crash_report;
 pub mod decode;
 pub mod device_name;
 pub mod duration;
