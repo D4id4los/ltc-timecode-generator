@@ -4380,11 +4380,21 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         assert!(matches!(result, Err(JobError::Cancelled)));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn fake_output(status: i32, stdout: &str, stderr: &str) -> std::process::Output {
         use std::os::unix::process::ExitStatusExt;
         std::process::Output {
             status: std::process::ExitStatus::from_raw(status),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn fake_output(status: i32, stdout: &str, stderr: &str) -> std::process::Output {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(status as u32),
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         }
