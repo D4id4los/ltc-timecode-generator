@@ -1135,35 +1135,49 @@ fn copy_file(
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut total: u64 = 0;
 
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(dst_file);
-            let _ = fs::remove_file(&tmp);
-            return Err(CopyError::Cancelled);
+    let copy_res: Result<(), CopyError> = (|| {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CopyError::Cancelled);
+            }
+
+            let n = src_file
+                .read(&mut buf)
+                .map_err(|e| CopyError::Io(format!("Read error on {:?}: {}", src, e)))?;
+            if n == 0 {
+                break;
+            }
+            dst_file
+                .write_all(&buf[..n])
+                .map_err(|e| CopyError::Io(format!("Write error on {:?}: {}", tmp, e)))?;
+            total += n as u64;
+            on_progress(total);
         }
 
-        let n = src_file
-            .read(&mut buf)
-            .map_err(|e| CopyError::Io(format!("Read error on {:?}: {}", src, e)))?;
-        if n == 0 {
-            break;
-        }
         dst_file
-            .write_all(&buf[..n])
-            .map_err(|e| CopyError::Io(format!("Write error on {:?}: {}", tmp, e)))?;
-        total += n as u64;
-        on_progress(total);
+            .sync_all()
+            .map_err(|e| CopyError::Io(format!("Sync error on {:?}: {}", tmp, e)))?;
+        if let Some(meta) = &src_meta {
+            apply_source_attributes(&dst_file, meta);
+        }
+        Ok(())
+    })();
+
+    // Close dst_file before removing or renaming (required on Windows).
+    drop(dst_file);
+
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
 
-    dst_file
-        .sync_all()
-        .map_err(|e| CopyError::Io(format!("Sync error on {:?}: {}", tmp, e)))?;
-    if let Some(meta) = &src_meta {
-        apply_source_attributes(&dst_file, meta);
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CopyError::Io(format!(
+            "Rename {:?} → {:?}: {}",
+            tmp, dst, e
+        )));
     }
-    drop(dst_file);
-    fs::rename(&tmp, dst)
-        .map_err(|e| CopyError::Io(format!("Rename {:?} → {:?}: {}", tmp, dst, e)))?;
     Ok(())
 }
 
@@ -3382,5 +3396,28 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         assert_eq!(units.len(), 2);
         assert_eq!(units[0].state, UnitState::Done);
         assert_eq!(units[1].state, UnitState::Skipped);
+    }
+
+    #[test]
+    fn copy_file_removes_tmp_on_read_error() {
+        let dir = TempDir::new().unwrap();
+        // S3 shape: a directory named like a media file as the source.
+        // On Unix, File::open succeeds on a directory and read() fails with EISDIR.
+        let src_dir = dir.path().join("C0001.MP4");
+        fs::create_dir(&src_dir).unwrap();
+        let out_dir = dir.path().join("out");
+        fs::create_dir(&out_dir).unwrap();
+        let dst = out_dir.join("C0001.MP4");
+        let tmp = dst.with_extension("offload_tmp");
+
+        let cancel = AtomicBool::new(false);
+        let res = copy_file(&src_dir, &dst, &cancel, &mut |_| {});
+        assert!(res.is_err(), "copying a directory must fail");
+        assert!(
+            !tmp.exists(),
+            "temp file '{}' must be removed on failure",
+            tmp.display()
+        );
+        assert!(!dst.exists(), "destination must not exist on failure");
     }
 }
