@@ -10,6 +10,7 @@ pub mod device_name;
 pub mod duration;
 pub mod edit_state;
 pub mod engine;
+pub mod fault;
 pub mod ffprobe;
 pub mod file_pattern;
 pub mod hw_cache;
@@ -100,6 +101,9 @@ pub use job::{
     JobOutcome, JobPhase, JobSpec, JobStatus, JobSupervisor, ProbeStatusLabel, ProgressSnapshot,
     ProgressTracker, SpeedMeter, UnitProgress, UnitSnapshot, UnitSpec, UnitState,
 };
+
+// Re-export fault-reporting types
+pub use fault::{AlertList, FaultAlert, FaultClass, FaultKind};
 
 // Re-export offload types
 pub use offload::{
