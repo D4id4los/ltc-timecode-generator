@@ -116,6 +116,81 @@ pub struct OffloadFileInfo {
     pub modified: Option<DateTime<Local>>,
 }
 
+/// Sanitise a user-supplied folder component (device folder name or date subfolder).
+///
+/// - Trims leading/trailing whitespace.
+/// - Returns `None` for empty strings, `.`, or `..` (caller keeps previous value).
+/// - Replaces path separators (`/`, `\`) and control characters with `_`.
+/// - Appends `_` to Windows-reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+///   `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive, with or without extension).
+/// - Caps at 80 Unicode scalar values on a char boundary.
+pub fn sanitize_folder_component(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return None;
+    }
+
+    let mut sanitized = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch == '/' || ch == '\\' || ch.is_control() {
+            sanitized.push('_');
+        } else {
+            sanitized.push(ch);
+        }
+        if sanitized.chars().count() >= 80 {
+            break;
+        }
+    }
+
+    let trimmed_after = sanitized.trim();
+    if trimmed_after.is_empty() || trimmed_after == "." || trimmed_after == ".." {
+        return None;
+    }
+
+    let stem = trimmed_after.split('.').next().unwrap_or(trimmed_after);
+    let upper = stem.to_ascii_uppercase();
+    let is_windows_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+
+    let mut result = trimmed_after.to_string();
+    if is_windows_reserved {
+        if let Some(dot_pos) = result.find('.') {
+            result.insert(dot_pos, '_');
+        } else {
+            result.push('_');
+        }
+        // Re-cap at 80 chars if suffix pushed over.
+        if result.chars().count() > 80 {
+            result = result.chars().take(80).collect();
+        }
+    }
+
+    Some(result)
+}
+
 /// Information about a detected media card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SdCardInfo {

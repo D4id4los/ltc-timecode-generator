@@ -2916,20 +2916,26 @@ fn handle_offload_command(
         }
 
         crate::command::OffloadCommand::SetParentName(name) => {
-            state.offload.parent_name = name;
+            if let Some(clean) = crate::offload::sanitize_folder_component(&name) {
+                state.offload.parent_name = clean;
+            }
         }
 
         crate::command::OffloadCommand::SetDeviceName(idx, name) => {
-            if let Some(card) = state.offload.cards.get_mut(idx) {
-                card.device_name = name;
-                card.name_source = DeviceNameSource::Manual;
+            if let Some(clean) = crate::offload::sanitize_folder_component(&name) {
+                if let Some(card) = state.offload.cards.get_mut(idx) {
+                    card.device_name = clean;
+                    card.name_source = DeviceNameSource::Manual;
+                }
             }
         }
 
         crate::command::OffloadCommand::SetDeviceNameByMount(mount, name) => {
-            if let Some(card) = state.offload.cards.iter_mut().find(|c| c.mount == mount) {
-                card.device_name = name;
-                card.name_source = DeviceNameSource::Manual;
+            if let Some(clean) = crate::offload::sanitize_folder_component(&name) {
+                if let Some(card) = state.offload.cards.iter_mut().find(|c| c.mount == mount) {
+                    card.device_name = clean;
+                    card.name_source = DeviceNameSource::Manual;
+                }
             }
         }
 
@@ -8657,5 +8663,99 @@ mod tests {
             els.current.converter.group_file_selection.is_empty(),
             "commands for non-selected groups must not create selection state"
         );
+    }
+
+    #[test]
+    fn sanitize_folder_component_table() {
+        use crate::offload::sanitize_folder_component;
+
+        // Empty / whitespace / dots → None
+        assert_eq!(sanitize_folder_component(""), None);
+        assert_eq!(sanitize_folder_component("   "), None);
+        assert_eq!(sanitize_folder_component("."), None);
+        assert_eq!(sanitize_folder_component(".."), None);
+        assert_eq!(sanitize_folder_component("  ..  "), None);
+
+        // Trimmed plain names pass through
+        assert_eq!(
+            sanitize_folder_component("  CAM_A  "),
+            Some("CAM_A".to_string())
+        );
+        assert_eq!(
+            sanitize_folder_component("2026-12-27"),
+            Some("2026-12-27".to_string())
+        );
+
+        // Path separators and control characters become '_'
+        assert_eq!(
+            sanitize_folder_component("../x"),
+            Some(".._x".to_string())
+        );
+        assert_eq!(
+            sanitize_folder_component("a/b\\c\0d"),
+            Some("a_b_c_d".to_string())
+        );
+
+        // Windows-reserved names get '_' suffix (case-insensitive, with or without extension)
+        assert_eq!(sanitize_folder_component("CON"), Some("CON_".to_string()));
+        assert_eq!(sanitize_folder_component("nul"), Some("nul_".to_string()));
+        assert_eq!(sanitize_folder_component("com1"), Some("com1_".to_string()));
+        assert_eq!(
+            sanitize_folder_component("LPT9.txt"),
+            Some("LPT9_.txt".to_string())
+        );
+        assert_eq!(
+            sanitize_folder_component("prn.foo.bar"),
+            Some("prn_.foo.bar".to_string())
+        );
+        assert_eq!(sanitize_folder_component("COM0"), Some("COM0".to_string()));
+
+        // Capped at 80 chars on a char boundary
+        let long = "é".repeat(100);
+        let sanitized = sanitize_folder_component(&long).unwrap();
+        assert_eq!(sanitized.chars().count(), 80);
+    }
+
+    #[test]
+    fn set_device_name_rejects_path_components() {
+        let mut els = EngineLoopState::new(AppStateSnapshot::initial());
+        let mut supervisor = JobSupervisor::new();
+        els.current.offload.cards.push(crate::offload::SdCardInfo {
+            mount: PathBuf::from("/mnt/card"),
+            volume_label: "CARD".to_string(),
+            device_name: "CARD".to_string(),
+            name_source: crate::offload::DeviceNameSource::VolumeLabel,
+            media_file_count: 0,
+            total_bytes: 0,
+            files: Vec::new(),
+            selected: Vec::new(),
+            selected_count: 0,
+            selected_bytes: 0,
+        });
+
+        handle_offload_command(
+            crate::command::OffloadCommand::SetDeviceNameByMount(
+                PathBuf::from("/mnt/card"),
+                "../x".to_string(),
+            ),
+            &mut els,
+            &mut supervisor,
+        );
+        let stored = els.current.offload.cards[0].device_name.clone();
+        assert!(
+            !stored.contains('/') && !stored.contains('\\'),
+            "stored device name must be a single path component, got: {stored:?}"
+        );
+
+        // Rejecting empty / ".." keeps the previous valid name
+        handle_offload_command(
+            crate::command::OffloadCommand::SetDeviceNameByMount(
+                PathBuf::from("/mnt/card"),
+                "..".to_string(),
+            ),
+            &mut els,
+            &mut supervisor,
+        );
+        assert_eq!(els.current.offload.cards[0].device_name, *stored);
     }
 }
