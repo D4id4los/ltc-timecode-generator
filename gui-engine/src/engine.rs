@@ -20,8 +20,7 @@ use crate::converter::{
     ConverterSettings, FfmpegCapabilities, LtcSourceGuardInput, LtcSourceIssue, ReadinessInput,
     RecordingType,
 };
-use crate::fault::AlertList;
-use crate::fault::{FaultKind, PayloadStage, MAX_DETAIL_CHARS};
+use crate::fault::{AlertList, FaultKind, PayloadStage, MAX_DETAIL_CHARS};
 use crate::ffprobe::VideoAudioProbe;
 use crate::hw_cache;
 use crate::job::CancelToken;
@@ -2133,13 +2132,8 @@ fn apply_ffmpeg_probe_result(current: &mut AppStateSnapshot, caps: FfmpegCapabil
 /// Dispatch a (non-stale) job event to its per-kind handler. The outer
 /// match is on `JobKind` — a closed enum with no wildcard arm, so adding a
 /// new `JobKind` without a handler is a compile error. Payload mismatches
-/// within a kind are logged, never silently dropped.
-/// True when `event` belongs to a superseded job: its JobId does not match
-/// the most recently spawned job for that kind (tracked in
-/// `JobSupervisor.latest_job`). Events from jobs whose kind was never
-/// spawned are also stale (defensive). Stale-result gating: without this,
-/// a cancelled job's late Finished event would clobber the state written
-/// by its replacement.
+/// within a kind are logged and raised as engine-owned alerts, never
+/// silently dropped.
 /// Record a job's internal failure as an engine-owned alert. Worker
 /// failures are shown through the job status and raise nothing; only a
 /// panic or an invariant violation (typed through `JobFailureCause`) is the
@@ -2206,6 +2200,12 @@ fn handle_alert_command(cmd: crate::command::AlertCommand, els: &mut EngineLoopS
     sync_alerts(els);
 }
 
+/// True when `event` belongs to a superseded job: its JobId does not match
+/// the most recently spawned job for that kind (tracked in
+/// `JobSupervisor.latest_job`). Events from jobs whose kind was never
+/// spawned are also stale (defensive). Stale-result gating: without this,
+/// a cancelled job's late Finished event would clobber the state written
+/// by its replacement.
 fn job_event_is_stale(
     latest_job: &std::collections::HashMap<JobKind, job::JobId>,
     event: &JobEvent,
@@ -8287,7 +8287,7 @@ mod tests {
             alerts[0].kind,
             FaultKind::PayloadMismatch {
                 job: JobKind::OffloadScan,
-                stage: crate::fault::PayloadStage::Finished,
+                stage: PayloadStage::Finished,
             }
         );
     }
@@ -8415,10 +8415,10 @@ mod tests {
                 module: "converter",
             },
             "s".into(),
-            "x".repeat(crate::fault::MAX_DETAIL_CHARS + 500),
+            "x".repeat(MAX_DETAIL_CHARS + 500),
         );
         let alerts = els.alerts.alerts();
-        assert_eq!(alerts[0].detail.len(), crate::fault::MAX_DETAIL_CHARS);
+        assert_eq!(alerts[0].detail.len(), MAX_DETAIL_CHARS);
     }
 
     #[test]
