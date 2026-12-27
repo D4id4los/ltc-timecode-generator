@@ -42,7 +42,7 @@ Crate/directory level only — file-level detail lives in the per-crate sections
 │   └── tests/                    # integration, cli_decode, tagger_mp4, converter_integration,
 │                                 #   video_extraction, real_world_fixtures
 ├── ltc-gui/                      # Primary GUI (egui/eframe): app.rs, shadows.rs, widgets/ (incl. alerts.rs), clap_anim.rs
-├── ltc-slint/                    # Alternative GUI (Slint): src/ + ui/ (split per concern)
+├── ltc-slint/                    # Alternative GUI (Slint): src/ + ui/ (split per concern, incl. alerts.slint)
 ├── audio-core/                   # Raw audio engine: encoder, decoders, cpal output, WAV readers
 ├── scripts/                      # bump-version.sh, sonar-gate.sh, sonar-overall-gate.sh, sonar-report.sh,
 │                                 #   test-lint.sh, release-notes.sh, build-libltc-static.sh
@@ -191,7 +191,7 @@ Threading: the GUI thread never touches AudioCore — lock-free ArcSwap reads on
 
 ## Slint GUI (`ltc-slint/`)
 
-Same pattern as ltc-gui — thin shell over gui-engine. `main.rs` registers Slint callbacks that send `GuiCommand`s and wires converter option models; `poll.rs` sets up the timer that loads snapshots into Slint properties, pulses the one-shot `flash-strike` clap trigger on `clap_seq` change (decay animated declaratively in `ui/app.slint`'s states block), and drains audio events into toasts. `ui/` is split per concern (app/clapper/clock/converter/offload/settings/status/theme/types/widgets.slint). Uses `rfd` for dialogs and `arboard` for clipboard.
+Same pattern as ltc-gui — thin shell over gui-engine. `main.rs` registers Slint callbacks that send `GuiCommand`s and wires converter option models; `poll.rs` sets up the timer that loads snapshots into Slint properties, pulses the one-shot `flash-strike` clap trigger on `clap_seq` change (decay animated declaratively in `ui/app.slint`'s states block), drains audio events into toasts (a disconnected mailbox sets the GUI-local `engine-stopped` banner — a normal close never reads the channel, so no false banner), and syncs fault alerts into the alert-bar model (pushed only when `alert_key` changes). `main.rs`'s `register_alerts` wires the alert-bar and report-dialog callbacks over `gui_engine::fault` (reports built at click time, `Frontend::Slint`; every dismiss goes through the sink, the engine-stopped row's id `-1` only flips the local banner flag), and `_run_gui` installs the panic hook right after `init_logger`. `ui/` is split per concern (app/alerts/clapper/clock/converter/offload/settings/status/theme/types/widgets.slint) — `ui/alerts.slint` holds the alert-bar and report-dialog overlays. Uses `rfd` for dialogs and `arboard` for clipboard.
 
 ## audio-core Crate
 

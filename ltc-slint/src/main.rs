@@ -6,11 +6,14 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gui_engine::command::{ConverterCommand, GuiCommand, OffloadCommand};
+use gui_engine::command::{AlertCommand, ConverterCommand, GuiCommand, OffloadCommand};
 use gui_engine::config;
 use gui_engine::state::AppStateSnapshot;
 use gui_engine::timecode::{self, FPS_OPTIONS};
-use gui_engine::{ArcSwap, JobKind, SAMPLE_RATE_OPTIONS};
+use gui_engine::{
+    build_report, collect_app_facts, collect_job_lines, default_redactions, ArcSwap, Frontend,
+    JobKind, ReportInput, ReportSubject, SAMPLE_RATE_OPTIONS,
+};
 use gui_engine::{AudioEvent, ChannelSel};
 use log::info;
 use slint::{ModelRc, SharedString, VecModel};
@@ -32,6 +35,12 @@ mod toast;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const CHANNEL_CHOICES: [ChannelSel; 3] = [ChannelSel::Left, ChannelSel::Right, ChannelSel::Both];
+
+// Success toast and dialog titles of the fault-report copy flows (the
+// ltc-gui wording, so both frontends behave alike).
+const TOAST_COPIED: &str = "Copied to clipboard";
+const REPORT_TITLE_BUG: &str = "Bug report";
+const REPORT_TITLE_DIAGNOSTICS: &str = "Copy diagnostics…";
 
 // ── Pure helpers ─────────────────────────────────────────────────────────
 // Extracted verbatim from the callbacks below so they can be unit-tested
@@ -156,6 +165,45 @@ fn build_ltc_report(result: &gui_engine::LtcDetectionResult) -> String {
     }
 
     report
+}
+
+/// The one place that assembles `ReportInput` for ltc-slint — thin glue
+/// over `gui_engine::fault`; all report logic lives in gui-engine.
+/// `latest_crash` is passed in so tests stay filesystem-free.
+fn build_fault_report(
+    snapshot: &AppStateSnapshot,
+    log_entries: &[String],
+    subject: ReportSubject,
+    engine_stopped: bool,
+    user_note: &str,
+    latest_crash: Option<&str>,
+) -> String {
+    build_report(&ReportInput {
+        subject,
+        frontend: Frontend::Slint,
+        facts: &collect_app_facts(snapshot, gui_engine::fault::now_local()),
+        alerts: &snapshot.alerts,
+        jobs: &collect_job_lines(snapshot),
+        engine_stopped,
+        latest_crash,
+        user_note,
+        log_tail: log_entries,
+        redactions: &default_redactions(),
+    })
+}
+
+/// Newest pending crash file under the config directory, when any.
+fn latest_crash_text() -> Option<String> {
+    let dir = gui_engine::crash_report::crash_reports_dir()?;
+    gui_engine::crash_report::latest_crash_report_text(&dir).map(|(_, text)| text)
+}
+
+/// Clone the log entries out of the buffer lock — the mutex is released
+/// before this returns, so it is never held across UI work.
+fn log_tail_entries(log: &Mutex<gui_engine::log_buffer::LogBuffer>) -> Vec<String> {
+    log.lock()
+        .map(|buf| buf.entries.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1370,6 +1418,165 @@ fn register_offload(ui: &AppWindow, rt: &GuiRuntime) {
     }
 }
 
+/// Fault-alert bar and report-dialog callbacks (fault-reporting plan,
+/// phase 4). Every report is built by `gui_engine::fault`; the open
+/// dialog's subject is GUI-local state (the Slint side keeps only the
+/// rendered title/text/note), like ltc-gui's `report_dialog` field. The
+/// engine-stopped row carries the id `-1`: its dismiss never sends a
+/// command because no engine is left to receive it.
+fn register_alerts(ui: &AppWindow, rt: &GuiRuntime) {
+    let open_subject: Arc<Mutex<Option<ReportSubject>>> = Arc::new(Mutex::new(None));
+
+    // ── Bar one-click copy ──────────────────────────────────────────────────
+    {
+        let state = rt.engine_state.clone();
+        let log_buffer = rt.log_buffer.clone();
+        let toasts = rt.toasts.clone();
+        let next_toast_id = rt.next_toast_id.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_copy_bug_report(move |id| {
+            let Some(u) = ui_weak.upgrade() else { return };
+            let s = state.load();
+            let log_entries = log_tail_entries(&log_buffer);
+            let engine_stopped = id == -1 || u.get_engine_stopped();
+            let latest_crash = latest_crash_text();
+            let report = build_fault_report(
+                &s,
+                &log_entries,
+                ReportSubject::BugReport,
+                engine_stopped,
+                "",
+                latest_crash.as_deref(),
+            );
+            if let Ok(mut ctx) = arboard::Clipboard::new() {
+                let _ = ctx.set_text(report);
+            }
+            push_toast(&toasts, &next_toast_id, &u, TOAST_COPIED, "success");
+        });
+    }
+
+    // ── Report dialog (details / diagnostics) ───────────────────────────────
+    {
+        let state = rt.engine_state.clone();
+        let log_buffer = rt.log_buffer.clone();
+        let open_subject = open_subject.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_open_report_details(move |id| {
+            let Some(u) = ui_weak.upgrade() else { return };
+            let s = state.load();
+            let log_entries = log_tail_entries(&log_buffer);
+            let engine_stopped = id == -1 || u.get_engine_stopped();
+            let latest_crash = latest_crash_text();
+            let report = build_fault_report(
+                &s,
+                &log_entries,
+                ReportSubject::BugReport,
+                engine_stopped,
+                "",
+                latest_crash.as_deref(),
+            );
+            *open_subject.lock().unwrap() = Some(ReportSubject::BugReport);
+            u.set_report_title(SharedString::from(REPORT_TITLE_BUG));
+            u.set_report_text(SharedString::from(report));
+            u.set_report_note(SharedString::from(""));
+            u.set_show_report_dialog(true);
+        });
+    }
+    {
+        let state = rt.engine_state.clone();
+        let log_buffer = rt.log_buffer.clone();
+        let open_subject = open_subject.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_copy_diagnostics(move || {
+            let Some(u) = ui_weak.upgrade() else { return };
+            let s = state.load();
+            let log_entries = log_tail_entries(&log_buffer);
+            let latest_crash = latest_crash_text();
+            let report = build_fault_report(
+                &s,
+                &log_entries,
+                ReportSubject::Diagnostics,
+                u.get_engine_stopped(),
+                "",
+                latest_crash.as_deref(),
+            );
+            *open_subject.lock().unwrap() = Some(ReportSubject::Diagnostics);
+            u.set_report_title(SharedString::from(REPORT_TITLE_DIAGNOSTICS));
+            u.set_report_text(SharedString::from(report));
+            u.set_report_note(SharedString::from(""));
+            u.set_show_report_dialog(true);
+        });
+    }
+    {
+        let state = rt.engine_state.clone();
+        let log_buffer = rt.log_buffer.clone();
+        let toasts = rt.toasts.clone();
+        let next_toast_id = rt.next_toast_id.clone();
+        let open_subject = open_subject.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_confirm_copy_report(move || {
+            let Some(u) = ui_weak.upgrade() else { return };
+            let Some(subject) = open_subject.lock().unwrap().take() else {
+                return;
+            };
+            let s = state.load();
+            let log_entries = log_tail_entries(&log_buffer);
+            let latest_crash = latest_crash_text();
+            let report = build_fault_report(
+                &s,
+                &log_entries,
+                subject,
+                u.get_engine_stopped(),
+                &u.get_report_note(),
+                latest_crash.as_deref(),
+            );
+            if let Ok(mut ctx) = arboard::Clipboard::new() {
+                let _ = ctx.set_text(report);
+            }
+            u.set_show_report_dialog(false);
+            push_toast(&toasts, &next_toast_id, &u, TOAST_COPIED, "success");
+        });
+    }
+    {
+        let open_subject = open_subject.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_cancel_report_dialog(move || {
+            *open_subject.lock().unwrap() = None;
+            if let Some(u) = ui_weak.upgrade() {
+                u.set_show_report_dialog(false);
+            }
+        });
+    }
+
+    // ── Dismiss (every command through the sink) ────────────────────────────
+    {
+        let cmd = rt.sink.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_dismiss_alert(move |id| {
+            if id == -1 {
+                // No engine is left to own this row.
+                if let Some(u) = ui_weak.upgrade() {
+                    u.set_engine_stopped_dismissed(true);
+                }
+                return;
+            }
+            if let Ok(id) = u64::try_from(id) {
+                let _ = cmd.send(GuiCommand::Alert(AlertCommand::Dismiss(id)));
+            }
+        });
+    }
+    {
+        let cmd = rt.sink.clone();
+        let ui_weak = ui.as_weak();
+        ui.on_dismiss_all_alerts(move || {
+            let _ = cmd.send(GuiCommand::Alert(AlertCommand::DismissAll));
+            if let Some(u) = ui_weak.upgrade() {
+                u.set_engine_stopped_dismissed(true);
+            }
+        });
+    }
+}
+
 fn _run_gui(
     cmd_tx: mpsc::Sender<GuiCommand>,
     engine_state: Arc<ArcSwap<AppStateSnapshot>>,
@@ -1377,6 +1584,10 @@ fn _run_gui(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let log_buffer =
         gui_engine::log_buffer::init_logger(gui_engine::log_buffer::DEFAULT_LOG_FILTER)?;
+
+    // Panics on any thread leave a crash report under the config directory;
+    // installed after the logger so the hook's error! reaches the buffer.
+    gui_engine::crash_report::install_panic_hook();
 
     info!("LTC Slint GUI v{} starting...", APP_VERSION);
     let os_name = std::env::consts::OS.to_uppercase();
@@ -1446,6 +1657,7 @@ fn _run_gui(
     register_converter_dropdowns(&ui, &rt);
     register_decode(&ui, &rt);
     register_offload(&ui, &rt);
+    register_alerts(&ui, &rt);
 
     // ── Poll timer — state sync ────────────────────────────────────────────
     let initial_clap_seq = engine_state.load().clapper.clap_seq;
@@ -1582,5 +1794,70 @@ mod tests {
         let report = build_ltc_report(&gui_engine::LtcDetectionResult::error("x"));
         assert!(!report.contains("Timecodes ("));
         assert!(report.contains("Timecode range:  —\n"));
+    }
+
+    fn fault_alert(id: u64) -> gui_engine::FaultAlert {
+        gui_engine::FaultAlert {
+            id,
+            kind: gui_engine::FaultKind::JobPanic {
+                job: gui_engine::JobKind::Conversion,
+            },
+            summary: format!("summary {id}"),
+            detail: "detail".into(),
+            first_seen: std::time::SystemTime::UNIX_EPOCH,
+            occurrences: 1,
+        }
+    }
+
+    #[test]
+    fn fault_report_bug_embeds_alert_and_note() {
+        let mut snapshot = AppStateSnapshot::initial();
+        snapshot.alerts = vec![fault_alert(1)];
+        let report = build_fault_report(
+            &snapshot,
+            &["entry 0".to_string()],
+            gui_engine::ReportSubject::BugReport,
+            false,
+            "pressed Start Offload",
+            None,
+        );
+        assert_eq!(report.matches("== Problem ==").count(), 1);
+        assert_eq!(report.matches("== Jobs ==").count(), 1);
+        assert_eq!(report.matches("== Log ==").count(), 1);
+        assert!(report.contains("pressed Start Offload"));
+        assert!(report.contains("summary 1"));
+        assert!(report.contains("entry 0"));
+    }
+
+    #[test]
+    fn fault_report_diagnostics_omits_the_problem_section() {
+        let mut snapshot = AppStateSnapshot::initial();
+        snapshot.alerts = vec![fault_alert(1)];
+        let report = build_fault_report(
+            &snapshot,
+            &[],
+            gui_engine::ReportSubject::Diagnostics,
+            false,
+            "",
+            None,
+        );
+        assert!(!report.contains("== Problem =="));
+        assert!(!report.contains("summary 1"));
+        assert!(report.contains("== Jobs =="));
+        assert!(report.contains("== Log =="));
+    }
+
+    #[test]
+    fn fault_report_engine_stopped_embeds_the_crash_text() {
+        let snapshot = AppStateSnapshot::initial();
+        let report = build_fault_report(
+            &snapshot,
+            &[],
+            gui_engine::ReportSubject::BugReport,
+            true,
+            "",
+            Some("crash body marker"),
+        );
+        assert!(report.contains("crash body marker"));
     }
 }
