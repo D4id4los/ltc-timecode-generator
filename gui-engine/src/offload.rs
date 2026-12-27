@@ -1244,7 +1244,7 @@ pub(crate) fn scan_media_files_with(
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     debug!("Skipping unreadable dir {:?}: {}", dir, e);
-                } else {
+                } else if e.kind() != std::io::ErrorKind::NotFound {
                     issues.push(OffloadScanIssue {
                         path: dir,
                         kind: ScanIssueKind::DirectoryUnreadable,
