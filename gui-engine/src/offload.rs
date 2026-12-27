@@ -1918,6 +1918,53 @@ pub fn run_offload_copy_job_with(
     )
 }
 
+/// Append ` (N)` before the extension (or at the end if no extension).
+fn append_collision_suffix(name: &str, n: u32) -> String {
+    if let Some(dot) = name.rfind('.') {
+        let base = &name[..dot];
+        let ext = &name[dot..];
+        format!("{} ({}){}", base, n, ext)
+    } else {
+        format!("{} ({})", name, n)
+    }
+}
+
+/// Find the next non-existing destination path by appending ` (2)`, ` (3)`, ...
+/// before the file extension. Never overwrites an existing file.
+fn next_available_destination(dst: &Path) -> PathBuf {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = dst
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    for n in 2u32.. {
+        let candidate = parent.join(append_collision_suffix(&file_name, n));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dst.to_path_buf()
+}
+
+/// True when `dst` already exists with the same byte length and a modified
+/// timestamp within 2 seconds of `src` (our own earlier copy).
+fn is_identical_existing_copy(src: &Path, dst: &Path) -> bool {
+    let (Ok(src_meta), Ok(dst_meta)) = (fs::metadata(src), fs::metadata(dst)) else {
+        return false;
+    };
+    if src_meta.len() != dst_meta.len() {
+        return false;
+    }
+    let (Ok(src_mod), Ok(dst_mod)) = (src_meta.modified(), dst_meta.modified()) else {
+        return false;
+    };
+    let diff = src_mod
+        .duration_since(dst_mod)
+        .or_else(|e| Ok::<_, std::convert::Infallible>(e.duration()))
+        .unwrap_or(Duration::MAX);
+    diff <= Duration::from_secs(2)
+}
+
 /// Full-options variant of [`run_offload_copy_job_with`] with injectable
 /// retry policy, verify mode, and sleeper (so unit tests never sleep).
 pub fn run_offload_copy_job_with_options(
@@ -1940,6 +1987,7 @@ pub fn run_offload_copy_job_with_options(
         return Ok(JobFinal::OffloadCopy {
             completed_devices: Vec::new(),
             failures: Vec::new(),
+            warnings: Vec::new(),
         });
     }
 
@@ -1948,6 +1996,7 @@ pub fn run_offload_copy_job_with_options(
 
     let mut completed: Vec<String> = Vec::new();
     let mut failures: Vec<OffloadFileFailure> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     let mut speed_meter = crate::job::SpeedMeter::new();
     let mut cumulative_bytes: u64 = 0;
 
@@ -2056,11 +2105,33 @@ pub fn run_offload_copy_job_with_options(
                 }
             }
 
+            // Existing-destination policy: never overwrite an existing file.
+            let effective_dst: PathBuf = if item.dst.exists() {
+                if is_identical_existing_copy(&item.src, &item.dst) {
+                    // Already copied by an earlier run: skip without overwriting.
+                    dev_done_bytes = cap_in_flight(dev_done_bytes + item.size, dev_bytes_total);
+                    dev_unit.set_bytes(
+                        cap_in_flight(dev_done_bytes, dev_bytes_total),
+                        dev_bytes_total,
+                    );
+                    continue;
+                }
+                let alt = next_available_destination(&item.dst);
+                warnings.push(format!(
+                    "{} already existed; saved as {}",
+                    item.dst.display(),
+                    alt.display()
+                ));
+                alt
+            } else {
+                item.dst.clone()
+            };
+
             dev_unit.set_message(format!(
                 "[{}/{}] {}",
                 item_idx + 1,
                 dev_total,
-                item.dst.display()
+                effective_dst.display()
             ));
 
             let done_before_item = cumulative_bytes + dev_done_bytes;
@@ -2071,7 +2142,7 @@ pub fn run_offload_copy_job_with_options(
             for attempt in 1..=max_attempts {
                 let mut bytes_copied: u64 = 0;
                 let unit_for_chunks = dev_unit.clone();
-                let result = copy_file_fn(&item.src, &item.dst, &cancel_flag, &mut |total| {
+                let result = copy_file_fn(&item.src, &effective_dst, &cancel_flag, &mut |total| {
                     let clamped = total.max(max_bytes_reported);
                     max_bytes_reported = clamped;
                     bytes_copied = clamped;
@@ -2125,7 +2196,7 @@ pub fn run_offload_copy_job_with_options(
             match final_result {
                 Ok(bytes_copied) => {
                     if bytes_copied > 0 && bytes_copied != item.size {
-                        let _ = fs::remove_file(&item.dst);
+                        let _ = fs::remove_file(&effective_dst);
                         let err = CopyError::ChangedSinceScan {
                             expected: item.size,
                             actual: bytes_copied,
@@ -2141,7 +2212,7 @@ pub fn run_offload_copy_job_with_options(
                         failures.push(OffloadFileFailure {
                             device: name.clone(),
                             src: item.src.clone(),
-                            dst: item.dst.clone(),
+                            dst: effective_dst.clone(),
                             error: err.clone(),
                         });
                         dev_unit.set_state(UnitState::Failed);
@@ -2149,24 +2220,24 @@ pub fn run_offload_copy_job_with_options(
                         dev_ok = false;
                         continue;
                     }
-                    if let Err(reason) = verify_copy(&item.src, &item.dst, verify_mode) {
+                    if let Err(reason) = verify_copy(&item.src, &effective_dst, verify_mode) {
                         warn!(
                             "Offload device '{}' [{}/{}] verify failed for '{}': {}",
                             name,
                             item_idx + 1,
                             dev_total,
-                            item.dst.display(),
+                            effective_dst.display(),
                             reason
                         );
                         let err = CopyError::VerifyFailed(VerifyFailure::Io(reason));
                         failures.push(OffloadFileFailure {
                             device: name.clone(),
                             src: item.src.clone(),
-                            dst: item.dst.clone(),
+                            dst: effective_dst.clone(),
                             error: err.clone(),
                         });
                         dev_unit.set_state(UnitState::Failed);
-                        dev_unit.set_message(format!("Verify failed: {}", item.dst.display()));
+                        dev_unit.set_message(format!("Verify failed: {}", effective_dst.display()));
                         dev_ok = false;
                         continue;
                     }
@@ -2249,6 +2320,7 @@ pub fn run_offload_copy_job_with_options(
     Ok(JobFinal::OffloadCopy {
         completed_devices: completed,
         failures,
+        warnings,
     })
 }
 
@@ -4347,6 +4419,7 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
             JobFinal::OffloadCopy {
                 completed_devices,
                 failures,
+                ..
             } => {
                 assert!(completed_devices.is_empty());
                 assert_eq!(failures.len(), 2);
@@ -4400,6 +4473,7 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
             Ok(JobFinal::OffloadCopy {
                 completed_devices,
                 failures,
+                ..
             }) if completed_devices == vec!["CAM".to_string()] && failures.is_empty()
         ));
         assert_eq!(calls, 2);
@@ -4529,6 +4603,7 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
             Ok(JobFinal::OffloadCopy {
                 completed_devices,
                 failures,
+                ..
             }) if completed_devices == vec!["B".to_string()] && failures.len() == 1
         ));
         assert_eq!(a_calls, 1, "a2.wav must not be attempted after CardGone");
@@ -4767,9 +4842,104 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
             Ok(JobFinal::OffloadCopy {
                 completed_devices,
                 failures,
+                ..
             }) if completed_devices.len() == 2 && failures.is_empty()
         ));
         assert_eq!(fs::read(dst_a).unwrap(), b"AAAA1111");
         assert_eq!(fs::read(dst_b).unwrap(), b"BBBB2222");
+    }
+
+    #[test]
+    fn existing_destination_with_different_content_is_suffixed_not_overwritten() {
+        // S6 shape: dst already exists with different bytes → old bytes intact,
+        // new bytes land under " (2)", warning recorded.
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("C0001.WAV");
+        let out = dir.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(&src, b"NEW_DATA").unwrap();
+        let dst = out.join("C0001.WAV");
+        {
+            let mut f = fs::File::create(&dst).unwrap();
+            f.write_all(b"OLD_DATA").unwrap();
+            let older = std::time::SystemTime::now() - Duration::from_secs(10);
+            f.set_times(fs::FileTimes::new().set_modified(older)).unwrap();
+        }
+
+        let (ctx, _rx) = test_job_context();
+        let res = run_offload_copy_job_with(
+            &ctx,
+            vec![vec![CopyPlanItem {
+                src,
+                dst: dst.clone(),
+                size: 8,
+            }]],
+            vec!["CAM".to_string()],
+            out.clone(),
+            &mut copy_file,
+        );
+        assert!(matches!(
+            res,
+            Ok(JobFinal::OffloadCopy {
+                completed_devices,
+                failures,
+                warnings,
+            }) if completed_devices == vec!["CAM".to_string()]
+                && failures.is_empty()
+                && warnings.len() == 1
+        ));
+        assert_eq!(fs::read(&dst).unwrap(), b"OLD_DATA");
+        assert_eq!(fs::read(out.join("C0001 (2).WAV")).unwrap(), b"NEW_DATA");
+    }
+
+    #[test]
+    fn rerunning_completed_plan_skips_existing_identical_files() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("C0001.WAV");
+        let out = dir.path().join("out");
+        fs::write(&src, b"SAME_BYTES").unwrap();
+
+        let plan = vec![vec![CopyPlanItem {
+            src: src.clone(),
+            dst: out.join("C0001.WAV"),
+            size: 10,
+        }]];
+
+        let (ctx1, _rx1) = test_job_context();
+        let res1 = run_offload_copy_job_with(
+            &ctx1,
+            plan.clone(),
+            vec!["CAM".to_string()],
+            out.clone(),
+            &mut copy_file,
+        );
+        assert!(res1.is_ok());
+
+        // Second run: must not copy again (no temp file, no "(2)" suffix).
+        let mut copy_calls = 0u32;
+        let mut spy = |s: &Path, d: &Path, c: &AtomicBool, p: &mut dyn FnMut(u64)| {
+            copy_calls += 1;
+            copy_file(s, d, c, p)
+        };
+        let (ctx2, _rx2) = test_job_context();
+        let res2 = run_offload_copy_job_with(
+            &ctx2,
+            plan,
+            vec!["CAM".to_string()],
+            out.clone(),
+            &mut spy,
+        );
+        assert!(matches!(
+            res2,
+            Ok(JobFinal::OffloadCopy {
+                completed_devices,
+                failures,
+                warnings,
+            }) if completed_devices == vec!["CAM".to_string()]
+                && failures.is_empty()
+                && warnings.is_empty()
+        ));
+        assert_eq!(copy_calls, 0, "identical existing copy must be skipped");
+        assert!(!out.join("C0001 (2).WAV").exists());
     }
 }

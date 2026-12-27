@@ -2513,7 +2513,7 @@ fn on_duration_probe_finished(els: &mut EngineLoopState, outcome: JobOutcome, pa
 
 fn on_offload_copy_finished(els: &mut EngineLoopState, outcome: JobOutcome, payload: JobFinal) {
     let cancelled = matches!(outcome, JobOutcome::Cancelled { .. });
-    let (completed_devices, failed_devices, cancelled, payload_failures) = {
+    let (completed_devices, failed_devices, cancelled, payload_failures, mut warnings) = {
         let status = match els.current.jobs.get_mut(&JobKind::OffloadCopy) {
             Some(status) => status,
             None => return,
@@ -2534,14 +2534,19 @@ fn on_offload_copy_finished(els: &mut EngineLoopState, outcome: JobOutcome, payl
             .filter(|u| u.state == job::UnitState::Failed)
             .map(|u| u.label.clone())
             .collect();
-        let (completed, payload_failures) = match &payload {
+        let (completed, payload_failures, payload_warnings) = match &payload {
             JobFinal::OffloadCopy {
                 completed_devices,
                 failures,
-            } if !cancelled => (completed_devices.clone(), failures.clone()),
-            _ => (completed_from_units, Vec::new()),
+                warnings,
+            } if !cancelled => (
+                completed_devices.clone(),
+                failures.clone(),
+                warnings.clone(),
+            ),
+            _ => (completed_from_units, Vec::new(), Vec::new()),
         };
-        (completed, failed, cancelled, payload_failures)
+        (completed, failed, cancelled, payload_failures, payload_warnings)
     };
 
     for name in &completed_devices {
@@ -2549,7 +2554,6 @@ fn on_offload_copy_finished(els: &mut EngineLoopState, outcome: JobOutcome, payl
             els.current.offload.completed_devices.push(name.clone());
         }
     }
-    let mut warnings: Vec<String> = Vec::new();
     for card in &els.current.offload.cards {
         if completed_devices.contains(&card.device_name) && !card.issues.is_empty() {
             warnings.push(format!(
@@ -7729,6 +7733,7 @@ mod tests {
             JobFinal::OffloadCopy {
                 completed_devices: vec!["CAM-A".to_string()],
                 failures: Vec::new(),
+                warnings: Vec::new(),
             },
         );
         // Duplicate arrival of the same device name must not double-push.
@@ -7738,6 +7743,7 @@ mod tests {
             JobFinal::OffloadCopy {
                 completed_devices: vec!["CAM-A".to_string()],
                 failures: Vec::new(),
+                warnings: Vec::new(),
             },
         );
 
@@ -7767,6 +7773,7 @@ mod tests {
             JobFinal::OffloadCopy {
                 completed_devices: vec![],
                 failures: Vec::new(),
+                warnings: Vec::new(),
             },
         );
 
@@ -7790,6 +7797,7 @@ mod tests {
             JobFinal::OffloadCopy {
                 completed_devices: vec!["CAM-A".to_string()],
                 failures: Vec::new(),
+                warnings: Vec::new(),
             },
         );
 

@@ -183,6 +183,7 @@ fn fake_copy_runner(device: &str) -> OffloadCopyFn {
         Ok(JobFinal::OffloadCopy {
             completed_devices: vec![device.clone()],
             failures: Vec::new(),
+            warnings: Vec::new(),
         })
     })
 }

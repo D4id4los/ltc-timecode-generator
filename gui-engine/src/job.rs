@@ -534,6 +534,7 @@ pub enum JobFinal {
     OffloadCopy {
         completed_devices: Vec<String>,
         failures: Vec<crate::offload::OffloadFileFailure>,
+        warnings: Vec<String>,
     },
     OffloadScan {
         cards: Vec<SdCardInfo>,

@@ -1427,6 +1427,7 @@ fn two_run_stall_runner(device: &str) -> OffloadCopyFn {
                 return Ok(JobFinal::OffloadCopy {
                     completed_devices: vec![device.clone()],
                     failures: Vec::new(),
+                    warnings: Vec::new(),
                 });
             }
             // Second run: stall mid-copy until cancelled.
