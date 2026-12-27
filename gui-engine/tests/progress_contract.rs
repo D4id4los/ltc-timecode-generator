@@ -355,7 +355,7 @@ fn make_fake_card(mount_suffix: usize) -> SdCardInfo {
         selected_bytes: 0,
         issues: Vec::new(),
         volume_dirty: None,
-    identity: None,
+        identity: None,
     }
 }
 

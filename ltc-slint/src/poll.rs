@@ -1339,7 +1339,7 @@ mod tests {
             selected_bytes: 2048,
             issues: Vec::new(),
             volume_dirty: None,
-        identity: None,
+            identity: None,
         }
     }
 

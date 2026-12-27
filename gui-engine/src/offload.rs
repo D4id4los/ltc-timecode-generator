@@ -617,7 +617,8 @@ impl Default for ScanProgress {
 pub enum VerifyMode {
     /// Compare source and destination file sizes.
     SizeOnly,
-    // Future: Checksum(ChecksumKind) — reserved for xxh3/blake3 later.
+    /// Hash bytes written with xxh3-128 and re-read the synced temp file before rename.
+    Checksum,
 }
 
 // ── A single copy item ──────────────────────────────────────────────────
@@ -1618,6 +1619,30 @@ fn copy_file(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u64),
 ) -> Result<(), CopyError> {
+    copy_file_with_verify(
+        src,
+        dst,
+        cancel,
+        on_progress,
+        VerifyMode::Checksum,
+        &mut |_| {},
+    )
+}
+
+/// Copy `src` to `dst` via `<dst>.offload_tmp`, optionally verifying the
+/// synced temp file with xxh3-128 readback before atomic rename.
+/// `after_sync` is an injectable test hook invoked after `sync_all()` and
+/// before readback verification.
+fn copy_file_with_verify(
+    src: &Path,
+    dst: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64),
+    mode: VerifyMode,
+    after_sync: &mut dyn FnMut(&Path),
+) -> Result<(), CopyError> {
+    use xxhash_rust::xxh3::Xxh3;
+
     let host_platform = if cfg!(target_os = "windows") {
         Platform::Windows
     } else {
@@ -1644,6 +1669,7 @@ fn copy_file(
 
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut total: u64 = 0;
+    let mut write_hasher = Xxh3::new();
 
     let copy_res: Result<(), CopyError> = (|| {
         loop {
@@ -1667,6 +1693,9 @@ fn copy_file(
             dst_file
                 .write_all(&buf[..n])
                 .map_err(|e| CopyError::Io(format!("Write error on {:?}: {}", tmp, e)))?;
+            if mode == VerifyMode::Checksum {
+                write_hasher.update(&buf[..n]);
+            }
             total += n as u64;
             on_progress(total);
         }
@@ -1680,12 +1709,29 @@ fn copy_file(
         Ok(())
     })();
 
-    // Close dst_file before removing or renaming (required on Windows).
+    // Close dst_file before readback, removal, or rename (required on Windows).
     drop(dst_file);
 
     if let Err(e) = copy_res {
         let _ = fs::remove_file(&tmp);
         return Err(e);
+    }
+
+    if mode == VerifyMode::Checksum {
+        after_sync(&tmp);
+        let expected = write_hasher.digest128();
+        let readback = hash_file_xxh3(&tmp);
+        match readback {
+            Ok(actual) if actual == expected => {}
+            Ok(_) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(CopyError::VerifyFailed(VerifyFailure::Checksum));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(CopyError::VerifyFailed(VerifyFailure::Io(e)));
+            }
+        }
     }
 
     if let Err(e) = fs::rename(&tmp, dst) {
@@ -1696,6 +1742,23 @@ fn copy_file(
         )));
     }
     Ok(())
+}
+
+fn hash_file_xxh3(path: &Path) -> Result<u128, String> {
+    use xxhash_rust::xxh3::Xxh3;
+    let mut f = fs::File::open(path).map_err(|e| format!("open {:?}: {}", path, e))?;
+    let mut buf = vec![0u8; COPY_BUF_SIZE];
+    let mut hasher = Xxh3::new();
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("read {:?}: {}", path, e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.digest128())
 }
 
 #[cfg(target_os = "macos")]
@@ -1745,6 +1808,14 @@ pub fn verify_copy(src: &Path, dst: &Path, mode: &VerifyMode) -> Result<(), Stri
                     "Size mismatch: source {} bytes, destination {} bytes",
                     src_len, dst_len
                 ));
+            }
+            Ok(())
+        }
+        VerifyMode::Checksum => {
+            let src_hash = hash_file_xxh3(src)?;
+            let dst_hash = hash_file_xxh3(dst)?;
+            if src_hash != dst_hash {
+                return Err(format!("Checksum mismatch between {:?} and {:?}", src, dst));
             }
             Ok(())
         }
@@ -1961,7 +2032,7 @@ impl Default for CopyJobOptions {
     fn default() -> Self {
         Self {
             retry: RetryPolicy::default(),
-            verify: VerifyMode::SizeOnly,
+            verify: VerifyMode::Checksum,
         }
     }
 }
@@ -2308,6 +2379,17 @@ pub fn run_offload_copy_job_for_devices(
                         final_result = Ok(bytes_copied);
                         break;
                     }
+                    Err(CopyError::VerifyFailed(VerifyFailure::Checksum))
+                        if attempt < max_attempts =>
+                    {
+                        warn!(
+                            "Offload device '{}' [{}/{}] checksum readback mismatch on attempt {} — retrying",
+                            name,
+                            item_idx + 1,
+                            dev_total,
+                            attempt
+                        );
+                    }
                     Err(CopyError::Cancelled) => {
                         final_result = Err(CopyError::Cancelled);
                         break;
@@ -2508,7 +2590,7 @@ mod tests {
             selected: select,
             issues: Vec::new(),
             volume_dirty: None,
-        identity: None,
+            identity: None,
         }
     }
 
@@ -4965,7 +5047,10 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         assert_eq!(plan.device_plans.len(), 2);
         let dst_a = plan.device_plans[0][0].dst.clone();
         let dst_b = plan.device_plans[1][0].dst.clone();
-        assert_ne!(dst_a, dst_b, "cross-card collision must produce distinct destinations");
+        assert_ne!(
+            dst_a, dst_b,
+            "cross-card collision must produce distinct destinations"
+        );
 
         let (ctx, _rx) = test_job_context();
         let res = run_offload_copy_job_with(
@@ -5001,7 +5086,8 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
             let mut f = fs::File::create(&dst).unwrap();
             f.write_all(b"OLD_DATA").unwrap();
             let older = std::time::SystemTime::now() - Duration::from_secs(10);
-            f.set_times(fs::FileTimes::new().set_modified(older)).unwrap();
+            f.set_times(fs::FileTimes::new().set_modified(older))
+                .unwrap();
         }
 
         let (ctx, _rx) = test_job_context();
@@ -5060,13 +5146,8 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
             copy_file(s, d, c, p)
         };
         let (ctx2, _rx2) = test_job_context();
-        let res2 = run_offload_copy_job_with(
-            &ctx2,
-            plan,
-            vec!["CAM".to_string()],
-            out.clone(),
-            &mut spy,
-        );
+        let res2 =
+            run_offload_copy_job_with(&ctx2, plan, vec!["CAM".to_string()], out.clone(), &mut spy);
         assert!(matches!(
             res2,
             Ok(JobFinal::OffloadCopy {
@@ -5143,5 +5224,51 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
                 && matches!(failures[0].error, CopyError::CardGone(_))
                 && matches!(failures[1].error, CopyError::CardSwapped(_))
         ));
+    }
+
+    #[test]
+    fn checksum_readback_catches_corrupt_tmp_and_normal_copy_passes() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("clip.wav");
+        fs::write(&src, b"original audio bytes 1234567890").unwrap();
+
+        // Normal checksum copy passes.
+        let dst_ok = dir.path().join("out_ok/clip.wav");
+        fs::create_dir_all(dst_ok.parent().unwrap()).unwrap();
+        let cancel = AtomicBool::new(false);
+        copy_file_with_verify(
+            &src,
+            &dst_ok,
+            &cancel,
+            &mut |_| {},
+            VerifyMode::Checksum,
+            &mut |_| {},
+        )
+        .expect("normal checksum copy should pass");
+        assert_eq!(
+            fs::read(&dst_ok).unwrap(),
+            b"original audio bytes 1234567890"
+        );
+
+        // Corrupting the temp file after sync_all before readback fails with
+        // VerifyFailed::Checksum and leaves neither tmp nor final dst.
+        let dst_bad = dir.path().join("out_bad/clip.wav");
+        fs::create_dir_all(dst_bad.parent().unwrap()).unwrap();
+        let err = copy_file_with_verify(
+            &src,
+            &dst_bad,
+            &cancel,
+            &mut |_| {},
+            VerifyMode::Checksum,
+            &mut |tmp| {
+                let mut bytes = fs::read(tmp).unwrap();
+                bytes[0] ^= 0xFF;
+                fs::write(tmp, &bytes).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, CopyError::VerifyFailed(VerifyFailure::Checksum));
+        assert!(!dst_bad.exists());
+        assert!(!dst_bad.with_extension("offload_tmp").exists());
     }
 }

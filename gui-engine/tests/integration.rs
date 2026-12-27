@@ -244,7 +244,7 @@ fn make_card(mount: &Path, device_name: &str, file_names: &[&str]) -> SdCardInfo
         selected_bytes: 0,
         issues: Vec::new(),
         volume_dirty: None,
-    identity: None,
+        identity: None,
     }
 }
 
@@ -1032,7 +1032,7 @@ fn card_for_existing_files(mount: &Path, device_name: &str, file_names: &[&str])
         selected_bytes: 0,
         issues: Vec::new(),
         volume_dirty: None,
-    identity: None,
+        identity: None,
     }
 }
 

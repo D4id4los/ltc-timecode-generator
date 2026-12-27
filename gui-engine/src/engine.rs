@@ -2546,7 +2546,13 @@ fn on_offload_copy_finished(els: &mut EngineLoopState, outcome: JobOutcome, payl
             ),
             _ => (completed_from_units, Vec::new(), Vec::new()),
         };
-        (completed, failed, cancelled, payload_failures, payload_warnings)
+        (
+            completed,
+            failed,
+            cancelled,
+            payload_failures,
+            payload_warnings,
+        )
     };
 
     for name in &completed_devices {
@@ -7453,7 +7459,7 @@ mod tests {
             selected_bytes: 0,
             issues: Vec::new(),
             volume_dirty: None,
-        identity: None,
+            identity: None,
         }
     }
 
@@ -8761,7 +8767,7 @@ mod tests {
             selected_bytes: 0,
             issues: Vec::new(),
             volume_dirty: None,
-        identity: None,
+            identity: None,
         });
 
         handle_offload_command(
