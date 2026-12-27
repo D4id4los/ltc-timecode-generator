@@ -313,6 +313,10 @@ fn engine_main_loop(
 
     let core = AudioCore::new();
     let mut els = EngineLoopState::new(initial);
+    raise_previous_crashes(
+        &mut els,
+        crate::crash_report::crash_reports_dir().as_deref(),
+    );
     // Sessions are never auto-activated at startup (restart keeps the
     // reset-to-default behaviour) — only listed for the Continue picker.
     els.sessions = config::load_sessions();
@@ -2187,14 +2191,54 @@ fn sync_alerts(els: &mut EngineLoopState) {
     els.current.alerts = els.alerts.alerts().to_vec();
 }
 
+/// Newest previous-crash reports listed at start, one alert each.
+const MAX_PREVIOUS_CRASH_ALERTS: usize = 3;
+/// Header lines of a crash report quoted into the alert `detail`.
+const CRASH_DETAIL_LINES: usize = 15;
+
+/// Raise one `PreviousCrash` alert per pending crash report in `dir`
+/// (newest first, at most [`MAX_PREVIOUS_CRASH_ALERTS`]). `None` raises
+/// nothing. Runs once at engine start, before the first tick.
+fn raise_previous_crashes(els: &mut EngineLoopState, dir: Option<&std::path::Path>) {
+    use crate::crash_report as crash;
+    let Some(dir) = dir else {
+        return;
+    };
+    for path in crash::pending_crash_reports(dir)
+        .into_iter()
+        .take(MAX_PREVIOUS_CRASH_ALERTS)
+    {
+        let detail = match crash::load_crash_report(&path) {
+            Ok(_) => crash::report_head(&path, CRASH_DETAIL_LINES),
+            Err(e) => e.to_string(),
+        };
+        let fault = FaultKind::PreviousCrash { path: path.clone() };
+        raise_fault(els, fault.clone(), fault.summary(), detail);
+    }
+}
+
+/// Mark the file behind every dismissed `PreviousCrash` alert as
+/// dismissed, so it is not listed again on the next start.
+fn retire_previous_crashes(kinds: impl IntoIterator<Item = FaultKind>) {
+    for kind in kinds {
+        if let FaultKind::PreviousCrash { path } = kind {
+            if let Err(e) = crate::crash_report::mark_dismissed(&path) {
+                warn!("Previous crash report not marked as dismissed: {e}");
+            }
+        }
+    }
+}
+
 fn handle_alert_command(cmd: crate::command::AlertCommand, els: &mut EngineLoopState) {
     use crate::command::AlertCommand;
     match cmd {
         AlertCommand::Dismiss(id) => {
-            els.alerts.dismiss(id);
+            if let Some(kind) = els.alerts.dismiss(id) {
+                retire_previous_crashes([kind]);
+            }
         }
         AlertCommand::DismissAll => {
-            els.alerts.dismiss_all();
+            retire_previous_crashes(els.alerts.dismiss_all());
         }
     }
     sync_alerts(els);
@@ -8376,6 +8420,135 @@ mod tests {
         // An unknown id dismisses nothing.
         handle_alert_command(crate::command::AlertCommand::Dismiss(id + 100), &mut els);
         assert_eq!(els.alerts.alerts().len(), 1);
+    }
+
+    /// A minimal well-formed report carrying `message`.
+    fn plant_crash_report(dir: &Path, name: &str, message: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "LTC Timecode Generator crash report\nversion: 0.0.0\nbuild: debug\nos: test test\n\
+                 time: 2026-12-27T10:00:00+00:00\nthread: main\nlocation: a.rs:1:2\n\
+                 message: {message}\nbacktrace:\nframe 0\n"
+            ),
+        )
+        .expect("plant crash report");
+        path
+    }
+
+    #[test]
+    fn raise_previous_crashes_lists_at_most_three_newest_first() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut planted = Vec::new();
+        for (i, message) in ["m0", "m1", "m2", "m3", "m4"].iter().enumerate() {
+            planted.push(plant_crash_report(
+                dir.path(),
+                &format!("crash-20261227-10000{i}-1.txt"),
+                message,
+            ));
+        }
+        let mut els = test_els(AppStateSnapshot::initial());
+        raise_previous_crashes(&mut els, Some(dir.path()));
+        sync_alerts(&mut els);
+        let kinds: Vec<FaultKind> = els.current.alerts.iter().map(|a| a.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            (2..5)
+                .rev()
+                .map(|i| FaultKind::PreviousCrash {
+                    path: planted[i].clone()
+                })
+                .collect::<Vec<_>>()
+        );
+        assert!(els
+            .current
+            .alerts
+            .iter()
+            .all(|a| a.detail.contains("message: m")));
+
+        // No config directory → nothing is raised; an empty one neither.
+        let mut els = test_els(AppStateSnapshot::initial());
+        raise_previous_crashes(&mut els, None);
+        assert!(els.alerts.is_empty());
+        let empty = tempfile::tempdir().expect("tempdir");
+        raise_previous_crashes(&mut els, Some(empty.path()));
+        assert!(els.alerts.is_empty());
+    }
+
+    #[test]
+    fn raise_previous_crashes_reports_an_unreadable_file_as_detail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("crash-bad.txt");
+        std::fs::write(&path, "not a report").expect("plant");
+        let mut els = test_els(AppStateSnapshot::initial());
+        raise_previous_crashes(&mut els, Some(dir.path()));
+        let kind = FaultKind::PreviousCrash { path: path.clone() };
+        let alert = els
+            .alerts
+            .alerts()
+            .iter()
+            .find(|a| a.kind == kind)
+            .expect("alert raised");
+        assert_eq!(
+            alert.detail,
+            crate::crash_report::load_crash_report(&path)
+                .unwrap_err()
+                .to_string()
+        );
+    }
+
+    #[test]
+    fn dismissing_a_previous_crash_alert_marks_the_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = plant_crash_report(dir.path(), "crash-a.txt", "m");
+        let mut els = test_els(AppStateSnapshot::initial());
+        raise_previous_crashes(&mut els, Some(dir.path()));
+        let id = els.alerts.alerts()[0].id;
+        let other = raise_fault(
+            &mut els,
+            FaultKind::UnhandledCommand {
+                module: "converter",
+            },
+            "s".into(),
+            "d".into(),
+        );
+        assert_eq!(els.alerts.alerts().len(), 2);
+
+        handle_alert_command(crate::command::AlertCommand::Dismiss(id), &mut els);
+        assert!(!path.exists());
+        assert_eq!(
+            crate::crash_report::pending_crash_reports(dir.path()),
+            Vec::<PathBuf>::new()
+        );
+        // The other alert is untouched.
+        assert_eq!(els.alerts.alerts()[0].id, other);
+        handle_alert_command(crate::command::AlertCommand::Dismiss(other), &mut els);
+    }
+
+    #[test]
+    fn dismissing_a_previous_crash_whose_file_is_gone_still_dismisses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = plant_crash_report(dir.path(), "crash-gone.txt", "m");
+        let mut els = test_els(AppStateSnapshot::initial());
+        raise_previous_crashes(&mut els, Some(dir.path()));
+        std::fs::remove_file(&path).expect("remove");
+        let id = els.alerts.alerts()[0].id;
+        handle_alert_command(crate::command::AlertCommand::Dismiss(id), &mut els);
+        assert!(els.alerts.is_empty());
+    }
+
+    #[test]
+    fn dismiss_all_marks_every_previous_crash_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = plant_crash_report(dir.path(), "crash-a.txt", "a");
+        let b = plant_crash_report(dir.path(), "crash-b.txt", "b");
+        let mut els = test_els(AppStateSnapshot::initial());
+        raise_previous_crashes(&mut els, Some(dir.path()));
+        assert_eq!(els.alerts.alerts().len(), 2);
+        handle_alert_command(crate::command::AlertCommand::DismissAll, &mut els);
+        assert!(!a.exists() && !b.exists());
+        assert!(els.alerts.is_empty());
     }
 
     #[test]

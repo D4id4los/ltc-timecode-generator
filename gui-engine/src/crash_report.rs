@@ -423,6 +423,15 @@ pub fn latest_crash_report_text(dir: &Path) -> Option<(PathBuf, String)> {
     Some((path, text))
 }
 
+/// The first `lines` lines of the report at `path` (its header plus the
+/// start of the backtrace), joined with newlines. Empty when it cannot be
+/// read — the caller has already validated the file.
+pub fn report_head(path: &Path, lines: usize) -> String {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().take(lines).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default()
+}
+
 /// Rename to `<name>.dismissed` so the report is no longer pending.
 pub fn mark_dismissed(path: &Path) -> Result<(), CrashReportError> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();

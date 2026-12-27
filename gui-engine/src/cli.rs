@@ -1233,7 +1233,12 @@ fn spawn_gui_engine(cli: Cli) -> CliOutcome {
     std::thread::Builder::new()
         .name("gui-engine".to_string())
         .spawn(move || {
-            crate::engine::engine_main(cmd_rx, state_clone, use_libltc, event_tx);
+            // An engine panic ends the thread cleanly (its senders drop,
+            // which the GUIs detect) instead of tearing down the process
+            // with an unjoined-thread error.
+            crate::crash_report::run_guarded("gui-engine", move || {
+                crate::engine::engine_main(cmd_rx, state_clone, use_libltc, event_tx);
+            });
         })
         .expect("failed to spawn gui-engine thread");
 

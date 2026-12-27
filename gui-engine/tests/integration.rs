@@ -1130,6 +1130,60 @@ fn panicking_offload_job_raises_alert_until_dismissed() {
 }
 
 #[test]
+fn engine_start_raises_previous_crash_alert_from_config_dir() {
+    init_test_config();
+    let reports = gui_engine::crash_report::crash_reports_dir().expect("isolated config dir");
+    std::fs::create_dir_all(&reports).expect("create crash-reports dir");
+    // Unique name: the config temp directory is shared per test binary.
+    let path = reports.join(format!(
+        "crash-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    std::fs::write(
+        &path,
+        "LTC Timecode Generator crash report\nversion: 0.0.0\nbuild: debug\nos: test test\n\
+         time: 2026-12-27T10:00:00+00:00\nthread: gui-engine\nlocation: a.rs:1:2\n\
+         message: integration probe\nbacktrace:\nframe 0\n",
+    )
+    .expect("plant crash report");
+    let dismissed = path.with_file_name(format!(
+        "{}.dismissed",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .expect("planted name")
+    ));
+
+    let engine = spawn_engine_with_seams(EngineSeams {
+        ffmpeg_caps: Box::new(fake_probe),
+        ..EngineSeams::default()
+    });
+    let expected = FaultKind::PreviousCrash { path: path.clone() };
+    let snap = wait_for_snapshot(&engine.state, "PreviousCrash alert", |s| {
+        s.alerts.iter().any(|a| a.kind == expected)
+    });
+    let alert = snap
+        .alerts
+        .iter()
+        .find(|a| a.kind == expected)
+        .expect("PreviousCrash alert is present");
+    assert_eq!(alert.occurrences, 1);
+    assert!(alert.detail.contains("message: integration probe"));
+    engine
+        .tx
+        .send(GuiCommand::Alert(AlertCommand::Dismiss(alert.id)))
+        .unwrap();
+    wait_for_snapshot(&engine.state, "alerts dismissed", |s| s.alerts.is_empty());
+    engine.shutdown();
+
+    assert!(dismissed.exists(), "the report was renamed");
+    std::fs::remove_file(&dismissed).expect("clean up planted report");
+}
+
+#[test]
 fn test_offload_happy_path_scan_select_copy() {
     let _config_lock = take_offload_config_lock();
     let mount = make_persistent_dir("offload-happy-mount");
