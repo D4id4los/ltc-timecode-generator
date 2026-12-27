@@ -38,6 +38,20 @@ ignore = [
     # build-time proc macro only, no runtime attack surface.
     # Revisit: next keepawake/atspi bump.
     "RUSTSEC-2026-0372",
+    # RUSTSEC-2026-0724 — zbus: a message with an unknown header field
+    # makes affected versions stop reading from the connection (fix is in
+    # zbus >= 6.9.0). zbus is purely transitive (rfd -> ashpd, keepawake,
+    # accesskit -> atspi, Slint's winit backend) and every one of those
+    # parents is still on the zbus 5 line even at their latest in-range
+    # releases (a full `cargo update` only reaches zbus 5.19), so no
+    # lockfile upgrade exists. Exposure is limited: this is a D-Bus
+    # *client* on the session bus (file-portal dialogs, screensaver
+    # inhibit, accessibility), never a service owning a name, so the
+    # worst case is a hung/failed portal or inhibit call caused by a
+    # same-user session peer — LTC generation and conversion do not
+    # depend on D-Bus. Revisit: as soon as rfd/keepawake/accesskit/Slint
+    # publish zbus 6 based releases, or 2027-06-30 at the latest.
+    "RUSTSEC-2026-0724",
     # RUSTSEC-2026-0543 — chrono unmaintained (soft-deprecated 2026-01-22,
     # chronotope/chrono#1768: maintenance winding down, jiff recommended,
     # takeover at the maintainer's discretion). Unmaintained notice only,
