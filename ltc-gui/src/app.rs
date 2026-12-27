@@ -1,6 +1,6 @@
 use crate::text::{text, TextStyle};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -97,6 +97,8 @@ impl Tab {
 pub enum NotificationType {
     Error,
     Warning,
+    /// Copied / done — green, short-lived.
+    Success,
 }
 
 pub struct ToastNotification {
@@ -132,6 +134,12 @@ pub struct AppState {
     // Debug log
     pub show_debug_log: bool,
     pub show_app_menu: bool,
+    /// The engine thread ended (its event channel disconnected) — there
+    /// is no engine left to own this, so the GUI must.
+    pub engine_stopped: bool,
+    pub engine_stopped_dismissed: bool,
+    /// Open bug-report / diagnostics preview dialog.
+    pub report_dialog: Option<widgets::alerts::ReportDialog>,
     pub app_menu_pos: Option<egui::Pos2>,
     pub log_buffer: Arc<Mutex<gui_engine::log_buffer::LogBuffer>>,
 
@@ -212,6 +220,9 @@ impl AppState {
             has_requested_maximize: false,
             show_debug_log: false,
             show_app_menu: false,
+            engine_stopped: false,
+            engine_stopped_dismissed: false,
+            report_dialog: None,
             app_menu_pos: None,
             log_buffer,
             sh: Shadows::new(&initial),
@@ -473,9 +484,22 @@ impl eframe::App for AppState {
 
         // 5. Process engine events into toasts — drained from the
         //    audio-event channel, not the snapshot (one-shot mailbox).
-        while let Ok(evt) = self.event_rx.try_recv() {
-            if let Some((nt, msg)) = audio_event_to_notification(&evt) {
-                self.add_notification(nt, msg);
+        // A disconnected channel means the engine thread ended (its
+        // senders dropped) — shown in the alert bar until dismissed. A
+        // normal close exits without reading the channel, so no false
+        // banner there.
+        loop {
+            match self.event_rx.try_recv() {
+                Ok(evt) => {
+                    if let Some((nt, msg)) = audio_event_to_notification(&evt) {
+                        self.add_notification(nt, msg);
+                    }
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.engine_stopped = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
             }
         }
 
@@ -579,6 +603,8 @@ impl eframe::App for AppState {
         let bg = self.theme.colors().app_bg;
         let clip_rect = ui.clip_rect();
         ui.painter().rect_filled(clip_rect, 0.0, bg);
+
+        widgets::alerts::render_alert_bar(ui, self);
 
         egui::ScrollArea::both()
             .id_salt(crate::ids::root_scroll())
@@ -1117,6 +1143,7 @@ impl AppState {
                 let (r, g, b) = match toast.notification_type {
                     NotificationType::Error => (0xEF, 0x44, 0x44),
                     NotificationType::Warning => (0xF5, 0x9E, 0x0B),
+                    NotificationType::Success => (0x22, 0xC5, 0x5E),
                 };
 
                 let bg = Color32::from_rgba_unmultiplied(0x1A, 0x1A, 0x1E, alpha);
@@ -1156,7 +1183,7 @@ impl AppState {
         }
     }
 
-    fn add_notification(&mut self, nt: NotificationType, message: String) {
+    pub(crate) fn add_notification(&mut self, nt: NotificationType, message: String) {
         let duration = match nt {
             NotificationType::Error => Duration::from_secs(6),
             _ => Duration::from_secs(4),

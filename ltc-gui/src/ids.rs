@@ -41,6 +41,11 @@ pub fn root_scroll() -> &'static str {
     "root_scroll"
 }
 
+/// Salt for the fault-alert bar drawn above the root ScrollArea.
+pub fn alert_bar() -> &'static str {
+    "alert_bar"
+}
+
 /// Salt for the Debug‑Log window's ScrollArea.
 pub fn debug_log_scroll() -> &'static str {
     "debug_log_scroll"

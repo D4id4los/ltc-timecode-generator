@@ -289,6 +289,13 @@ pub fn kernel_version() -> Option<String> {
     (!release.is_empty()).then(|| release.to_string())
 }
 
+/// The caller's clock read for `collect_app_facts` — the only place
+/// the report path reads the time, so the builders themselves stay
+/// clock-free (and ltc-gui needs no chrono dependency).
+pub fn now_local() -> DateTime<Local> {
+    Local::now()
+}
+
 pub fn collect_app_facts(snapshot: &AppStateSnapshot, generated_at: DateTime<Local>) -> AppFacts {
     AppFacts {
         version: env!("CARGO_PKG_VERSION").to_string(),

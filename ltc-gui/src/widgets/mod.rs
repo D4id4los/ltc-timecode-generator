@@ -1,3 +1,4 @@
+pub mod alerts;
 pub mod bound;
 pub mod clapper;
 pub mod clock;
