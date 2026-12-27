@@ -83,10 +83,12 @@ pub fn handle_panic(
     }
 }
 
-/// Install the process-wide panic hook: chains to the previous hook (the
-/// standard stderr message still appears), then writes a crash report into
-/// `<config>/crash-reports`. Idempotent; returns whether this call installed
-/// it. Never call it from a test — see the module tests.
+/// Install the process-wide panic hook: writes a crash report into
+/// `<config>/crash-reports`, then chains to the previous hook (the
+/// standard stderr message still appears). The report goes first so a
+/// previous hook that itself panics cannot cost the report. Idempotent;
+/// returns whether this call installed it. Never call it from a test —
+/// see the module tests.
 pub fn install_panic_hook() -> bool {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.swap(true, Ordering::SeqCst) {
@@ -94,7 +96,6 @@ pub fn install_panic_hook() -> bool {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        previous(info);
         // The report directory is resolved at panic time, not at install
         // time, so it follows the config override in force.
         let reports_dir = crash_reports_dir();
@@ -103,6 +104,7 @@ pub fn install_panic_hook() -> bool {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = handle_panic(info, reports_dir.as_deref());
         }));
+        previous(info);
     }));
     true
 }

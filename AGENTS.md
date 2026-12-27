@@ -52,7 +52,7 @@ Crate/directory level only — file-level detail lives in the per-crate sections
 │                                 #   tmcd-roundtrip-trailing-moov.mp4, ltc-rw-* real-world corpus
 ├── VERSION_LOG.org               # Changelog (release notes source; newest first)
 ├── Cargo.toml                    # Workspace root + version SoT ([workspace.package])
-├── build-all-rust-targets.sh     # Local release build: linux x64 (glibc 2.31 floor) + windows x64, static libltc
+├── build-all-rust-targets.sh     # Local release build: linux x64 (glibc 2.31 floor) + windows x64, 
 ├── Dockerfile.gui-build          # i686 manual tablet-build image (speciality)
 └── .github/workflows/            # ci.yml, release.yml, mutants.yml
 ```
@@ -121,7 +121,7 @@ Published each tick as `Arc<ArcSwap<AppStateSnapshot>>`; GUIs `state.load()` loc
 - **Device switching**: stop LTC → stop output → re-init → restart LTC; reverts to the previous device on failure.
 
 ### Crash Reports (`crash_report.rs`)
-- **Panic hook**: `install_panic_hook()` (called by each GUI's `main` right after `init_logger`) chains to the previous hook, then runs `handle_panic`, which writes one text report per panic into `<config>/crash-reports/` (`crash_reports_dir()` = `config_base_dir()` + `crash-reports`; nothing is written without a config dir). It is idempotent and nothing on its path may panic (`unwrap`/`expect`/indexing are forbidden there — a panic inside a hook aborts the process; the report write is additionally wrapped in `catch_unwind`). `run_guarded(name, body)` is the same idea for a thread body: a caught panic is logged and returns `false`; `cli.rs`'s `spawn_gui_engine` runs the engine loop through it, so an engine panic ends the thread and drops its senders rather than tearing down the process.
+- **Panic hook**: `install_panic_hook()` (called by each GUI's `main` right after `init_logger`) writes one text report per panic into `<config>/crash-reports/` (`crash_reports_dir()` = `config_base_dir()` + `crash-reports`; nothing is written without a config dir), then chains to the previous hook. It is idempotent and nothing on its path may panic (`unwrap`/`expect`/indexing are forbidden there — a panic inside a hook aborts the process; the report write is additionally wrapped in `catch_unwind`). `run_guarded(name, body)` is the same idea for a thread body: a caught panic is logged and returns `false`; `cli.rs`'s `spawn_gui_engine` runs the engine loop through it, so an engine panic ends the thread and drops its senders rather than tearing down the process.
 - **File format** (a text contract; tests may assert its keys): `LTC Timecode Generator crash report`, then `version:`, `build: debug|release`, `os: <os> <arch>`, `time:` (RFC 3339, local offset), `thread:`, `location:` (`file:line:column`), `message:` (newlines escaped as `\n`, carriage returns as `\r`, backslashes as `\\`), `backtrace:` and the verbatim backtrace. Names are `crash-<YYYYMMDD-HHMMSSmmm>-<pid>.txt`, `-<n>` appended on collision.
 - **Errors** are the typed `CrashReportError` (`Write`/`Read`/`Malformed { line }`/`Rename`, hand-written `Display`, `std::error::Error`).
 - **Previous-crash alerts**: at engine start `raise_previous_crashes` raises one `FaultKind::PreviousCrash { path }` alert for each of the three newest pending reports (`*.txt`, newest first; `*.dismissed` excluded), `detail` = the first 15 lines of the file or the typed error's `Display`. Dismissing such an alert (singly or through `Dismiss all`) renames the file to `<name>.dismissed`; a failed rename is warn-logged, never blocks the loop.
@@ -423,7 +423,7 @@ cargo test                           # Run all Rust tests
 cargo clippy --all-targets           # Lint all workspace crates
 cd ltc-gui && cargo run --release    # Native Rust GUI (LIBGL_ALWAYS_SOFTWARE=1 forces software OpenGL)
 cd ltc-slint && cargo run --release  # Slint-based GUI
-./build-all-rust-targets.sh          # Local release builds: linux x64 + windows x64 (static libltc, glibc 2.31 floor)
+./build-all-rust-targets.sh          # Local release builds: linux x64 + windows x64 (, glibc 2.31 floor)
 ```
 
 **Windows x86_64 cross-compile** (Linux host → Windows binary): mingw-w64 linker + prebuilt libltc for Windows — see the `[target.x86_64-pc-windows-gnu]` sections in `README.org` ("Cross Compiling Libltc on Linux for Windows builds") and `.cargo/config.toml` (`BINDGEN_EXTRA_CLANG_ARGS`).
