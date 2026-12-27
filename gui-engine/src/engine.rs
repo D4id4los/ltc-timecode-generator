@@ -2549,11 +2549,21 @@ fn on_offload_copy_finished(els: &mut EngineLoopState, outcome: JobOutcome, payl
             els.current.offload.completed_devices.push(name.clone());
         }
     }
+    let mut warnings: Vec<String> = Vec::new();
+    for card in &els.current.offload.cards {
+        if completed_devices.contains(&card.device_name) && !card.issues.is_empty() {
+            warnings.push(format!(
+                "{}: listing incomplete ({} scan issue(s))",
+                card.device_name,
+                card.issues.len()
+            ));
+        }
+    }
     els.current.offload.run_summary = Some(crate::offload::OffloadRunSummary {
         completed_devices: completed_devices.clone(),
         failed_devices,
         failures: payload_failures,
-        warnings: Vec::new(),
+        warnings,
         cancelled,
     });
 
@@ -7437,6 +7447,8 @@ mod tests {
             selected: vec![false; count],
             selected_count: 0,
             selected_bytes: 0,
+            issues: Vec::new(),
+            volume_dirty: None,
         }
     }
 
@@ -8738,6 +8750,8 @@ mod tests {
             selected: Vec::new(),
             selected_count: 0,
             selected_bytes: 0,
+            issues: Vec::new(),
+            volume_dirty: None,
         });
 
         handle_offload_command(

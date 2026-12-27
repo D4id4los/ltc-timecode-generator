@@ -203,6 +203,15 @@ fn render_card(
                 );
             });
 
+            // ── Scan issues (amber) ──
+            for issue in &card.issues {
+                ui.label(
+                    text(ui, format!("⚠ {}: {}", issue.path.display(), issue.detail))
+                        .style(TextStyle::MonoValue, &colors)
+                        .color(colors.warning_amber),
+                );
+            }
+
             // ── File selection list ──
             if !card.files.is_empty() {
                 ui.add_space(4.0);
@@ -510,6 +519,20 @@ fn render_progress(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
+    // Warnings (amber).
+    if let Some(ref summary) = off.run_summary {
+        if !summary.warnings.is_empty() {
+            ui.add_space(4.0);
+            for w in &summary.warnings {
+                ui.label(
+                    text(ui, format!("⚠ {}", w))
+                        .style(TextStyle::MonoValue, &colors)
+                        .color(colors.warning_amber),
+                );
+            }
+        }
+    }
+
     // Error message.
     if let Some(ref err) = off.error {
         ui.label(
@@ -766,6 +789,8 @@ mod tests {
             selected: Vec::new(),
             selected_count,
             selected_bytes,
+            issues: Vec::new(),
+            volume_dirty: None,
         }
     }
 

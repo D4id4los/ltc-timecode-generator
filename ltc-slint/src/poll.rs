@@ -1337,6 +1337,8 @@ mod tests {
             selected: vec![true],
             selected_count: 1,
             selected_bytes: 2048,
+            issues: Vec::new(),
+            volume_dirty: None,
         }
     }
 

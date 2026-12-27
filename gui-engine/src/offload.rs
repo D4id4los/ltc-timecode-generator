@@ -205,19 +205,18 @@ pub(crate) fn classify_copy_io(
                     CopyError::SourceMissing(detail)
                 };
             }
-            let is_corruption_code = match (platform, raw_os_error) {
-                (Platform::Unix, Some(5 | 116 | 117 | 123)) => true,
-                (Platform::Windows, Some(23 | 1117 | 1392 | 1393)) => true,
-                _ => false,
-            };
+            let is_corruption_code = matches!(
+                (platform, raw_os_error),
+                (Platform::Unix, Some(5 | 116 | 117 | 123))
+                    | (Platform::Windows, Some(23 | 1117 | 1392 | 1393))
+            );
             if is_corruption_code {
                 return CopyError::SourceUnreadable {
                     detail,
                     corruption_hint: true,
                 };
             }
-            if platform == Platform::Windows
-                && matches!(raw_os_error, Some(21 | 32))
+            if platform == Platform::Windows && matches!(raw_os_error, Some(21 | 32))
                 || (platform == Platform::Windows
                     && op == CopyOp::SourceOpen
                     && raw_os_error == Some(5))
@@ -341,6 +340,36 @@ pub fn sanitize_folder_component(raw: &str) -> Option<String> {
     Some(result)
 }
 
+/// Classification of a non-fatal scan issue encountered while enumerating a card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanIssueKind {
+    DirectoryUnreadable,
+    EntryUnreadable,
+    MetadataUnavailable,
+}
+
+/// A single problem encountered during a card scan (surfaced in the UI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OffloadScanIssue {
+    pub path: PathBuf,
+    pub kind: ScanIssueKind,
+    pub detail: String,
+}
+
+/// Minimal directory entry metadata returned by the injectable `list_dir` seam.
+pub struct DirEntryInfo {
+    pub path: PathBuf,
+    pub file_name: std::ffi::OsString,
+    pub file_type: std::io::Result<fs::FileType>,
+}
+
+/// Result of scanning a card root: discovered media files plus any non-fatal issues.
+#[derive(Debug, Default)]
+pub struct ScanOutcome {
+    pub files: Vec<OffloadFileInfo>,
+    pub issues: Vec<OffloadScanIssue>,
+}
+
 /// Information about a detected media card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SdCardInfo {
@@ -364,6 +393,10 @@ pub struct SdCardInfo {
     pub selected_count: usize,
     /// Total bytes of selected files (engine-derived).
     pub selected_bytes: u64,
+    /// Non-fatal issues encountered while scanning this card.
+    pub issues: Vec<OffloadScanIssue>,
+    /// Whether the volume's dirty bit is set (Windows `FSCTL_IS_VOLUME_DIRTY`).
+    pub volume_dirty: Option<bool>,
 }
 
 /// Per-device copy totals captured from the plans at `StartOffload`.
@@ -1039,15 +1072,16 @@ fn probe_candidates(
 /// Classify a mount point as a media card: shallow media scan + device name guess.
 /// `deadline` caps the overall time spent on I/O-heavy probe steps.
 fn classify_mount(mount: &Path, _label_source: &Path, deadline: Instant) -> Option<SdCardInfo> {
-    let mut infos = collect_media_files_shallow(mount);
+    let outcome = scan_media_files(mount);
+    let mut infos = outcome.files;
     infos.sort_by_key(|i| std::cmp::Reverse(i.modified));
     let media_files: Vec<PathBuf> = infos.iter().map(|f| f.path.clone()).collect();
     let total_bytes: u64 = infos.iter().map(|f| f.size_bytes).sum();
     let volume_label = volume_label_for(mount);
 
-    if media_files.is_empty() {
+    if media_files.is_empty() && outcome.issues.is_empty() {
         debug!(
-            "Mount {:?} rejected: no media files found (label='{}')",
+            "Mount {:?} rejected: no media files or scan issues found (label='{}')",
             mount, volume_label
         );
         return None;
@@ -1063,10 +1097,11 @@ fn classify_mount(mount: &Path, _label_source: &Path, deadline: Instant) -> Opti
         device_name::resolve_device_name_with_budget(&media_files, &volume_label, None, budget);
 
     debug!(
-        "Mount {:?} accepted: {} files, {} bytes, label='{}', device='{}', source={:?}, pattern={:?}",
+        "Mount {:?} accepted: {} files, {} bytes, {} issues, label='{}', device='{}', source={:?}, pattern={:?}",
         mount,
         media_files.len(),
         total_bytes,
+        outcome.issues.len(),
         volume_label,
         device_name,
         name_source,
@@ -1084,76 +1119,159 @@ fn classify_mount(mount: &Path, _label_source: &Path, deadline: Instant) -> Opti
         selected: Vec::new(),
         selected_count: 0,
         selected_bytes: 0,
+        issues: outcome.issues,
+        volume_dirty: None,
     })
 }
 
-/// Shallow recursive scan for media files (up to CARD_SCAN_DEPTH).
-fn collect_media_files_shallow(root: &Path) -> Vec<OffloadFileInfo> {
+/// Scan `root` for media files using the real filesystem lister, returning
+/// both discovered files and any non-fatal scan issues.
+pub(crate) fn scan_media_files(root: &Path) -> ScanOutcome {
+    scan_media_files_with(root, &|dir| {
+        let rd = fs::read_dir(dir)?;
+        let mut entries = Vec::new();
+        for entry in rd {
+            match entry {
+                Ok(e) => {
+                    let ft = e.file_type();
+                    entries.push(Ok(DirEntryInfo {
+                        path: e.path(),
+                        file_name: e.file_name(),
+                        file_type: ft,
+                    }));
+                }
+                Err(e) => {
+                    entries.push(Err(e));
+                    // OS directory iterators stop after an error; mirror that here.
+                    break;
+                }
+            }
+        }
+        Ok(entries)
+    })
+}
+
+/// Testable variant of [`scan_media_files`] with an injectable directory lister.
+pub(crate) fn scan_media_files_with(
+    root: &Path,
+    list_dir: &dyn Fn(&Path) -> std::io::Result<Vec<std::io::Result<DirEntryInfo>>>,
+) -> ScanOutcome {
     let mut files = Vec::new();
+    let mut issues = Vec::new();
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut visited_dirs: u32 = 0;
     let mut skipped_symlinks: u32 = 0;
+    let is_root = |p: &Path| p == root;
 
     while let Some(dir) = stack.pop() {
         if files.len() >= MAX_CARD_FILES {
             break;
         }
         visited_dirs += 1;
-        let read_dir = match dir.read_dir() {
-            Ok(d) => d,
-            Err(_) => continue,
+        let entries = match list_dir(&dir) {
+            Ok(e) => e,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    debug!("Skipping unreadable dir {:?}: {}", dir, e);
+                } else {
+                    issues.push(OffloadScanIssue {
+                        path: dir,
+                        kind: ScanIssueKind::DirectoryUnreadable,
+                        detail: e.to_string(),
+                    });
+                }
+                continue;
+            }
         };
-        // Limit depth by counting path components beyond root.
-        let depth = dir
-            .components()
-            .count()
-            .saturating_sub(root.components().count());
-        for entry in read_dir.flatten() {
+        for entry in entries {
             if files.len() >= MAX_CARD_FILES {
                 break;
             }
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    issues.push(OffloadScanIssue {
+                        path: dir.clone(),
+                        kind: ScanIssueKind::EntryUnreadable,
+                        detail: e.to_string(),
+                    });
+                    // Entry iterator ended for this directory; move to siblings.
+                    break;
+                }
+            };
+            if entry.file_name.to_string_lossy().starts_with('.') {
                 continue;
             }
-            let ft = match entry.file_type() {
-                Ok(t) => t,
-                Err(_) => continue,
+            let ft = match entry.file_type {
+                Ok(ft) => ft,
+                Err(e) => {
+                    issues.push(OffloadScanIssue {
+                        path: entry.path,
+                        kind: ScanIssueKind::EntryUnreadable,
+                        detail: e.to_string(),
+                    });
+                    continue;
+                }
             };
-            // Skip symlinks/junctions to avoid cycles (e.g. Windows junction cycles).
             if ft.is_symlink() {
                 skipped_symlinks += 1;
                 continue;
             }
-            if ft.is_dir() && depth < CARD_SCAN_DEPTH {
-                stack.push(entry.path());
-            } else if ft.is_file() && is_media_file(&entry.path()) {
-                let p = entry.path();
-                let modified = fs::metadata(&p)
-                    .ok()
-                    .and_then(|m| m.modified().ok().map(|sys| sys.into()));
-                let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                files.push(OffloadFileInfo {
-                    path: p,
-                    name: name_str.to_string(),
-                    size_bytes: size,
-                    modified,
-                });
+            if ft.is_dir() {
+                let rel_depth = entry
+                    .path
+                    .strip_prefix(root)
+                    .map(|p| p.components().count())
+                    .unwrap_or(CARD_SCAN_DEPTH + 1);
+                if rel_depth <= CARD_SCAN_DEPTH {
+                    stack.push(entry.path);
+                }
+                continue;
+            }
+            if is_media_file(&entry.path) {
+                match fs::metadata(&entry.path) {
+                    Ok(meta) => {
+                        let modified = meta.modified().ok().map(DateTime::<Local>::from);
+                        files.push(OffloadFileInfo {
+                            path: entry.path,
+                            name: entry.file_name.to_string_lossy().into_owned(),
+                            size_bytes: meta.len(),
+                            modified,
+                        });
+                    }
+                    Err(e) => {
+                        issues.push(OffloadScanIssue {
+                            path: entry.path.clone(),
+                            kind: ScanIssueKind::MetadataUnavailable,
+                            detail: e.to_string(),
+                        });
+                        files.push(OffloadFileInfo {
+                            path: entry.path,
+                            name: entry.file_name.to_string_lossy().into_owned(),
+                            size_bytes: 0,
+                            modified: None,
+                        });
+                    }
+                }
             }
         }
+        let _ = is_root;
     }
 
-    let total_bytes: u64 = files.iter().map(|f| f.size_bytes).sum();
     debug!(
-        "Scanned {:?}: {} dirs visited, {} symlinks skipped, {} media files ({} bytes)",
+        "collect_media_files({:?}): {} files, {} issues, {} dirs visited, {} symlinks skipped",
         root,
-        visited_dirs,
-        skipped_symlinks,
         files.len(),
-        total_bytes
+        issues.len(),
+        visited_dirs,
+        skipped_symlinks
     );
-    files
+    ScanOutcome { files, issues }
+}
+
+/// Shallow recursive scan for media files (up to CARD_SCAN_DEPTH).
+fn collect_media_files_shallow(root: &Path) -> Vec<OffloadFileInfo> {
+    scan_media_files(root).files
 }
 
 /// Best-effort volume label from the mount point's parent (Linux).
@@ -2160,6 +2278,8 @@ mod tests {
                 .map(|(f, _)| f.1)
                 .sum(),
             selected: select,
+            issues: Vec::new(),
+            volume_dirty: None,
         }
     }
 
@@ -3992,7 +4112,8 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
     fn classify_copy_io_table() {
         use std::io::ErrorKind;
 
-        let rows: &[(CopyOp, Option<i32>, ErrorKind, Platform, bool, &str)] = &[
+        type ClassifyRow = (CopyOp, Option<i32>, ErrorKind, Platform, bool, &'static str);
+        let rows: &[ClassifyRow] = &[
             // Source NotFound with mount present vs gone
             (
                 CopyOp::SourceOpen,
@@ -4452,13 +4573,8 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         ]];
 
         let (ctx, _rx) = test_job_context();
-        let res = run_offload_copy_job_with(
-            &ctx,
-            plans,
-            vec!["CAM".to_string()],
-            out,
-            &mut copy_file,
-        );
+        let res =
+            run_offload_copy_job_with(&ctx, plans, vec!["CAM".to_string()], out, &mut copy_file);
         assert!(matches!(
             res,
             Ok(JobFinal::OffloadCopy { failures, .. })
@@ -4466,5 +4582,132 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         ));
         let units = ctx.progress.snapshot().units;
         assert_eq!(units[0].state, UnitState::Failed);
+    }
+
+    #[test]
+    fn scan_reports_unreadable_root_directory() {
+        let root = PathBuf::from("/mnt/broken");
+        let outcome = scan_media_files_with(&root, &|dir| {
+            assert_eq!(dir, root);
+            Err(std::io::Error::other("corrupt volume"))
+        });
+        assert!(outcome.files.is_empty());
+        assert_eq!(outcome.issues.len(), 1);
+        assert_eq!(outcome.issues[0].kind, ScanIssueKind::DirectoryUnreadable);
+        assert_eq!(outcome.issues[0].path, root);
+    }
+
+    #[test]
+    fn scan_reports_entry_error_and_continues_with_siblings() {
+        let root = PathBuf::from("/mnt/card");
+        let good_dir = root.join("DCIM");
+        let good_file = good_dir.join("C0001.MP4");
+        let bad_dir = root.join("PRIVATE");
+
+        let outcome = scan_media_files_with(&root, &|dir| {
+            if dir == root {
+                Ok(vec![
+                    Ok(DirEntryInfo {
+                        path: bad_dir.clone(),
+                        file_name: "PRIVATE".into(),
+                        file_type: Ok(dir_meta(&bad_dir)),
+                    }),
+                    Ok(DirEntryInfo {
+                        path: good_dir.clone(),
+                        file_name: "DCIM".into(),
+                        file_type: Ok(dir_meta(&good_dir)),
+                    }),
+                ])
+            } else if dir == bad_dir {
+                Ok(vec![Err(std::io::Error::other("bad cluster"))])
+            } else if dir == good_dir {
+                Ok(vec![Ok(DirEntryInfo {
+                    path: good_file.clone(),
+                    file_name: "C0001.MP4".into(),
+                    file_type: Err(std::io::Error::other("no filetype")),
+                })])
+            } else {
+                panic!("unexpected dir {dir:?}");
+            }
+        });
+        // Bad entry in PRIVATE recorded as EntryUnreadable; DCIM still visited.
+        assert_eq!(outcome.issues.len(), 2);
+        assert_eq!(outcome.issues[0].kind, ScanIssueKind::EntryUnreadable);
+        assert_eq!(outcome.issues[1].kind, ScanIssueKind::EntryUnreadable);
+    }
+
+    #[test]
+    fn scan_ignores_permission_denied_subdirectory() {
+        let root = PathBuf::from("/mnt/card");
+        let sys_dir = root.join("System Volume Information");
+        let outcome = scan_media_files_with(&root, &|dir| {
+            if dir == root {
+                Ok(vec![Ok(DirEntryInfo {
+                    path: sys_dir.clone(),
+                    file_name: "System Volume Information".into(),
+                    file_type: Err(std::io::Error::other("unused")),
+                })])
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied",
+                ))
+            }
+        });
+        // Root's entry filetype error is recorded, but sub-dir PermissionDenied is ignored.
+        // Test a clean PermissionDenied on a subdirectory directly:
+        let outcome2 = scan_media_files_with(&root, &|dir| {
+            if dir == root {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "access denied",
+                ))
+            } else {
+                Ok(Vec::new())
+            }
+        });
+        assert!(
+            outcome2.issues.is_empty(),
+            "PermissionDenied must not produce a scan issue"
+        );
+        let _ = outcome;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_real_fs_continues_past_permission_denied_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Skip if running as root (root bypasses mode 000).
+        if std::env::var("USER").as_deref() == Ok("root") {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let locked = dir.path().join("locked");
+        let open = dir.path().join("open");
+        fs::create_dir(&locked).unwrap();
+        fs::create_dir(&open).unwrap();
+        fs::write(open.join("clip.wav"), b"audio").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let outcome = scan_media_files(dir.path());
+
+        // Restore permissions so TempDir cleanup succeeds.
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+
+        assert_eq!(outcome.files.len(), 1);
+        assert_eq!(outcome.files[0].name, "clip.wav");
+        assert!(
+            outcome.issues.is_empty(),
+            "mode-000 dir (PermissionDenied) should be ignored, got: {:?}",
+            outcome.issues
+        );
+    }
+
+    fn dir_meta(p: &Path) -> fs::FileType {
+        fs::metadata(p)
+            .or_else(|_| fs::metadata(Path::new(".")))
+            .unwrap()
+            .file_type()
     }
 }

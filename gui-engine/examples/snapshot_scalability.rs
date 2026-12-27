@@ -51,6 +51,8 @@ fn heavy_snapshot() -> AppStateSnapshot {
         selected: vec![true; CARD_FILES],
         selected_count: CARD_FILES,
         selected_bytes: 0,
+        issues: Vec::new(),
+        volume_dirty: None,
     };
     for i in 0..CARD_FILES {
         card.files.push(OffloadFileInfo {

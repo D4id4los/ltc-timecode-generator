@@ -214,6 +214,8 @@ fn build_sources(src_root: &Path, devices: &[(&str, usize, u64)]) -> Vec<SdCardI
             selected: vec![true; selected_count],
             selected_count,
             selected_bytes,
+            issues: Vec::new(),
+            volume_dirty: None,
         });
     }
     cards
