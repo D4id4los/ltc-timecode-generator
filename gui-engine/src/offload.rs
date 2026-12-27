@@ -1326,6 +1326,19 @@ pub fn plan_copies_for_files_with_sizes(
     device_name: &str,
     dest_parent: &Path,
 ) -> Vec<CopyPlanItem> {
+    let mut used_names: HashMap<String, u32> = HashMap::new();
+    plan_copies_for_files_with_sizes_and_used(files, device_name, dest_parent, &mut used_names)
+}
+
+/// Plan copies using pre-determined sizes and a caller-owned `used_names` map,
+/// enabling run-wide collision resolution across multiple cards sharing a
+/// device folder name.
+fn plan_copies_for_files_with_sizes_and_used(
+    files: &[(PathBuf, u64)],
+    device_name: &str,
+    dest_parent: &Path,
+    used_names: &mut HashMap<String, u32>,
+) -> Vec<CopyPlanItem> {
     let dest_dir = dest_parent.join(device_name);
 
     // Collision suffixes must be reproducible: assign them in sorted src
@@ -1333,7 +1346,6 @@ pub fn plan_copies_for_files_with_sizes(
     let mut sorted: Vec<(PathBuf, u64)> = files.to_vec();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut used_names: HashMap<String, u32> = HashMap::new();
     let mut plans = Vec::new();
 
     for (src, size) in &sorted {
@@ -1342,7 +1354,7 @@ pub fn plan_copies_for_files_with_sizes(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "unknown".to_string());
 
-        let dst_name = resolve_collision(&name, &mut used_names);
+        let dst_name = resolve_collision(&name, used_names);
         let dst = dest_dir.join(&dst_name);
         plans.push(CopyPlanItem {
             src: src.clone(),
@@ -1405,6 +1417,7 @@ pub fn build_copy_plan(
     let dest_parent = parent_folder.join(parent_name);
 
     let device_names: Vec<String> = cards.iter().map(|c| c.device_name.clone()).collect();
+    let mut used_by_device: HashMap<String, HashMap<String, u32>> = HashMap::new();
     let device_plans: Vec<Vec<CopyPlanItem>> = cards
         .iter()
         .map(|card| {
@@ -1415,7 +1428,13 @@ pub fn build_copy_plan(
                 .filter(|(_, &sel)| sel)
                 .map(|(f, _)| (f.path.clone(), f.size_bytes))
                 .collect();
-            plan_copies_for_files_with_sizes(&selected_with_sizes, &card.device_name, &dest_parent)
+            let used = used_by_device.entry(card.device_name.clone()).or_default();
+            plan_copies_for_files_with_sizes_and_used(
+                &selected_with_sizes,
+                &card.device_name,
+                &dest_parent,
+                used,
+            )
         })
         .collect();
 
@@ -4709,5 +4728,48 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
             .or_else(|_| fs::metadata(Path::new(".")))
             .unwrap()
             .file_type()
+    }
+
+    #[test]
+    fn build_copy_plan_avoids_cross_card_collision() {
+        // S1 shape: two cards with the same device_name both have C0001.WAV.
+        let dir = TempDir::new().unwrap();
+        let card_a_dir = dir.path().join("card_a");
+        let card_b_dir = dir.path().join("card_b");
+        fs::create_dir_all(&card_a_dir).unwrap();
+        fs::create_dir_all(&card_b_dir).unwrap();
+        let fa = card_a_dir.join("C0001.WAV");
+        let fb = card_b_dir.join("C0001.WAV");
+        fs::write(&fa, b"AAAA1111").unwrap();
+        fs::write(&fb, b"BBBB2222").unwrap();
+
+        let mut card_a = card("CAM", vec![(fa.to_str().unwrap(), 8)], vec![true]);
+        card_a.mount = card_a_dir;
+        let mut card_b = card("CAM", vec![(fb.to_str().unwrap(), 8)], vec![true]);
+        card_b.mount = card_b_dir;
+
+        let plan = build_copy_plan(&[card_a, card_b], dir.path(), "2026-12-27").unwrap();
+        assert_eq!(plan.device_plans.len(), 2);
+        let dst_a = plan.device_plans[0][0].dst.clone();
+        let dst_b = plan.device_plans[1][0].dst.clone();
+        assert_ne!(dst_a, dst_b, "cross-card collision must produce distinct destinations");
+
+        let (ctx, _rx) = test_job_context();
+        let res = run_offload_copy_job_with(
+            &ctx,
+            plan.device_plans,
+            plan.device_names,
+            plan.dest_parent,
+            &mut copy_file,
+        );
+        assert!(matches!(
+            res,
+            Ok(JobFinal::OffloadCopy {
+                completed_devices,
+                failures,
+            }) if completed_devices.len() == 2 && failures.is_empty()
+        ));
+        assert_eq!(fs::read(dst_a).unwrap(), b"AAAA1111");
+        assert_eq!(fs::read(dst_b).unwrap(), b"BBBB2222");
     }
 }
