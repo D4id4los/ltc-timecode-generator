@@ -598,6 +598,11 @@ mod hook_tests {
     /// Report directory the temporary probe hook hands to `handle_panic`.
     /// A static, not an environment variable: tests in one process share
     /// the environment, and a var would race between parallel tests.
+    /// The panic hook is process-global: under plain `cargo test` the hook
+    /// tests share one process, so only one temporary hook may be in place
+    /// at a time (nextest isolates per test, `cargo test` does not).
+    static HOOK_LOCK: Mutex<()> = Mutex::new(());
+
     fn probe_dir() -> &'static Mutex<Option<PathBuf>> {
         static PROBE_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
         PROBE_DIR.get_or_init(|| Mutex::new(None))
@@ -613,6 +618,7 @@ mod hook_tests {
     /// temporary hook routes exactly that payload to `handle_panic`. The
     /// previous hook is always restored; the real hook is never installed.
     fn panic_into(dir: Option<PathBuf>, payload: &'static str) -> Option<Option<PathBuf>> {
+        let _serial = lock(&HOOK_LOCK);
         *lock(probe_dir()) = dir;
         let previous = std::panic::take_hook();
         let written = Arc::new(Mutex::new(None));
