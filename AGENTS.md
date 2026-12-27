@@ -36,7 +36,7 @@ Crate/directory level only — file-level detail lives in the per-crate sections
 ```
 ├── gui-engine/                   # Shared engine crate (lib gui_engine)
 │   ├── src/                      # engine.rs (loop, EngineSeams), command.rs, state.rs, job.rs (async jobs),
-│   │                             #   cli.rs, decode.rs, offload.rs, fault.rs, converter/ (directory module),
+│   │                             #   cli.rs, decode.rs, offload.rs, fault.rs, crash_report.rs, converter/ (directory module),
 │   │                             #   naming/duration/subprocess/device_name/ffprobe/tagger/... helpers
 │   ├── examples/                 # ltc-corpus-sweep (WP-RW field-regression sweep)
 │   └── tests/                    # integration, cli_decode, tagger_mp4, converter_integration,
@@ -119,6 +119,13 @@ Published each tick as `Arc<ArcSwap<AppStateSnapshot>>`; GUIs `state.load()` loc
 - **Init**: 3 retries with exponential backoff (50 → 100 → 200 ms); permanent errors (permission denied) are not retried, transient (device busy) are.
 - **Recovery**: on `StreamDied`/`RecoveryNeeded`, up to 3 recovery cycles (stop → reinit → restart LTC if it was playing). The branch logic is the pure `recovery_action(event, attempts)` decision function (`StreamDead` → hard reset without consuming a soft attempt; soft events → `Attempt`/`Exhausted` vs `MAX_RECOVERY_ATTEMPTS`), unit-tested as a decision table and integration-tested via `EngineSeams.audio_events`; the attempt counter is published as `audio_recovery_attempts` and reset by a successful re-init.
 - **Device switching**: stop LTC → stop output → re-init → restart LTC; reverts to the previous device on failure.
+
+### Crash Reports (`crash_report.rs`)
+- **Panic hook**: `install_panic_hook()` (called by each GUI's `main` right after `init_logger`) chains to the previous hook, then runs `handle_panic`, which writes one text report per panic into `<config>/crash-reports/` (`crash_reports_dir()` = `config_base_dir()` + `crash-reports`; nothing is written without a config dir). It is idempotent and nothing on its path may panic (`unwrap`/`expect`/indexing are forbidden there — a panic inside a hook aborts the process; the report write is additionally wrapped in `catch_unwind`). `run_guarded(name, body)` is the same idea for a thread body: a caught panic is logged and returns `false`; `spawn_engine_for_gui` runs the engine loop through it, so an engine panic ends the thread and drops its senders rather than tearing down the process.
+- **File format** (a text contract; tests may assert its keys): `LTC Timecode Generator crash report`, then `version:`, `build: debug|release`, `os: <os> <arch>`, `time:` (RFC 3339, local offset), `thread:`, `location:` (`file:line:column`), `message:` (newlines escaped as `\n`, backslashes as `\\`), `backtrace:` and the verbatim backtrace. Names are `crash-<YYYYMMDD-HHMMSSmmm>-<pid>.txt`, `-<n>` appended on collision.
+- **Errors** are the typed `CrashReportError` (`Write`/`Read`/`Malformed { line }`/`Rename`, hand-written `Display`, `std::error::Error`).
+- **Previous-crash alerts**: at engine start `raise_previous_crashes` raises one `FaultKind::PreviousCrash { path }` alert for each of the three newest pending reports (`*.txt`, newest first; `*.dismissed` excluded), `detail` = the first 15 lines of the file or the typed error's `Display`. Dismissing such an alert (singly or through `Dismiss all`) renames the file to `<name>.dismissed`; a failed rename is warn-logged, never blocks the loop.
+- **Testing**: the real hook is **never installed by a test**. It is process-global, and under plain `cargo test` any deliberate panic in the same process would write a crash file into the config directory the test binary shares. Tests drive `handle_panic` with an explicit directory through a temporary hook that routes one known payload, plus the file functions and `run_guarded`.
 
 ### Offload / Card-Ingest Subsystem
 `gui-engine/src/offload.rs`; dedicated **Offload** tab in both GUIs.
