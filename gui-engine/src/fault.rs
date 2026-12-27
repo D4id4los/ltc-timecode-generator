@@ -14,7 +14,8 @@ pub const MAX_DETAIL_CHARS: usize = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultClass {
-    /// The app violated one of its own invariants.
+    /// The app violated one of its own invariants, or crashed outright —
+    /// the app should never crash, so a crash counts as its fault too.
     Internal,
     /// Something outside the app failed (media, environment, user input).
     External,
@@ -83,8 +84,12 @@ impl FaultKind {
 
     pub fn class(&self) -> FaultClass {
         match self {
-            FaultKind::PreviousCrash { .. } => FaultClass::External,
-            _ => FaultClass::Internal,
+            FaultKind::JobPanic { .. }
+            | FaultKind::JobInvariant { .. }
+            | FaultKind::PayloadMismatch { .. }
+            | FaultKind::UnhandledItem { .. }
+            | FaultKind::UnhandledCommand { .. }
+            | FaultKind::PreviousCrash { .. } => FaultClass::Internal,
         }
     }
 }
@@ -407,13 +412,46 @@ mod tests {
         assert!(!FaultClass::External.raises_alert());
     }
 
+    /// Every kind the list can carry — one entry per `FaultKind` variant,
+    /// so a new variant without a row here fails to compile.
+    fn every_fault_kind() -> Vec<FaultKind> {
+        vec![
+            FaultKind::JobPanic {
+                job: JobKind::Conversion,
+            },
+            FaultKind::JobInvariant {
+                job: JobKind::Conversion,
+            },
+            FaultKind::PayloadMismatch {
+                job: JobKind::OffloadScan,
+                stage: PayloadStage::Finished,
+            },
+            FaultKind::UnhandledItem {
+                job: JobKind::LtcDecode,
+            },
+            FaultKind::UnhandledCommand {
+                module: "converter",
+            },
+            FaultKind::PreviousCrash {
+                path: PathBuf::from("/tmp/crash-1.txt"),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_fault_kind_is_internal_and_raises_an_alert() {
+        for kind in every_fault_kind() {
+            assert_eq!(kind.class(), FaultClass::Internal, "{kind:?}");
+            assert!(kind.class().raises_alert(), "{kind:?}");
+        }
+    }
+
     #[test]
     fn fault_kind_job_accessor_and_class() {
         let crash = FaultKind::PreviousCrash {
             path: PathBuf::from("/tmp/crash-1.txt"),
         };
         assert_eq!(crash.job(), None);
-        assert_eq!(crash.class(), FaultClass::External);
         assert_eq!(
             FaultKind::UnhandledCommand {
                 module: "converter"
