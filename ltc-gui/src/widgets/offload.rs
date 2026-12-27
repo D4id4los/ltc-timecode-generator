@@ -652,10 +652,26 @@ fn render_device_progress_row(
         ui.add(egui::ProgressBar::new(dev_pct).desired_width(ui.available_width()));
     }
 
-    if let UnitState::Running = unit.state {
-        if !unit.message.is_empty() {
-            ui.label(text(ui, format!("  {}", unit.message)).style(TextStyle::MonoValue, colors));
-        }
+    if let Some(detail) = device_detail_text(unit) {
+        let color = match unit.state {
+            UnitState::Failed => colors.error_red,
+            _ => colors.text_main,
+        };
+        ui.label(
+            text(ui, format!("  {}", detail))
+                .style(TextStyle::MonoValue, colors)
+                .color(color),
+        );
+    }
+}
+
+/// Pure detail line for a device progress row: returns the unit's message
+/// whenever non-empty, regardless of state (Running, Failed, Done, Skipped).
+fn device_detail_text(unit: &gui_engine::job::UnitSnapshot) -> Option<&str> {
+    if unit.message.is_empty() {
+        None
+    } else {
+        Some(unit.message.as_str())
     }
 }
 
@@ -839,5 +855,27 @@ mod tests {
             modified: None,
         };
         assert_eq!(info.path.file_name(), Some(std::ffi::OsStr::new("a.wav")));
+    }
+
+    #[test]
+    fn device_detail_text_failed_unit_surfaces_message() {
+        let mut u = unit(0.4, UnitState::Failed);
+        u.message = "Copy error: disk full".to_string();
+        // test-lint: allow(text-pin): pass-through of unit.message is the contract
+        assert_eq!(device_detail_text(&u), Some("Copy error: disk full"));
+    }
+
+    #[test]
+    fn device_detail_text_done_unit_without_message_is_none() {
+        let u = unit(1.0, UnitState::Done);
+        assert_eq!(device_detail_text(&u), None);
+    }
+
+    #[test]
+    fn device_detail_text_skipped_unit_surfaces_message() {
+        let mut u = unit(0.0, UnitState::Skipped);
+        u.message = "No files selected".to_string();
+        // test-lint: allow(text-pin): pass-through of unit.message is the contract
+        assert_eq!(device_detail_text(&u), Some("No files selected"));
     }
 }

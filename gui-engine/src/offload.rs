@@ -1532,7 +1532,7 @@ pub fn run_offload_copy_job_with(
         if dev_ok {
             completed.push(name.clone());
             dev_unit.finish();
-            dev_unit.set_message("Completed");
+            dev_unit.set_message("");
         }
     }
 
@@ -3289,5 +3289,36 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         };
         let result = udisks_mount_with("/dev/sdb1", &mut runner).unwrap();
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn completed_device_has_no_unit_message() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("a.wav");
+        let dst = dir.path().join("out/a.wav");
+        fs::write(&src, b"hello").unwrap();
+
+        let (ctx, _rx) = test_job_context();
+        let plans = vec![vec![CopyPlanItem {
+            src,
+            dst,
+            size: 5,
+        }]];
+        let res = run_offload_copy_job_with(
+            &ctx,
+            plans,
+            vec!["CAM".to_string()],
+            dir.path().join("out"),
+            &mut copy_file,
+        );
+        assert!(res.is_ok());
+        let units = ctx.progress.snapshot().units;
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].state, UnitState::Done);
+        assert!(
+            units[0].message.is_empty(),
+            "plainly completed device should have an empty message, got: {:?}",
+            units[0].message
+        );
     }
 }
