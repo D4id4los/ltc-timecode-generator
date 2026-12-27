@@ -36,7 +36,7 @@ Crate/directory level only — file-level detail lives in the per-crate sections
 ```
 ├── gui-engine/                   # Shared engine crate (lib gui_engine)
 │   ├── src/                      # engine.rs (loop, EngineSeams), command.rs, state.rs, job.rs (async jobs),
-│   │                             #   cli.rs, decode.rs, offload.rs, converter/ (directory module),
+│   │                             #   cli.rs, decode.rs, offload.rs, fault.rs, converter/ (directory module),
 │   │                             #   naming/duration/subprocess/device_name/ffprobe/tagger/... helpers
 │   ├── examples/                 # ltc-corpus-sweep (WP-RW field-regression sweep)
 │   └── tests/                    # integration, cli_decode, tagger_mp4, converter_integration,
@@ -81,7 +81,8 @@ User action → GUI event handler → mpsc::Sender<GuiCommand>
 All async background tasks (conversion, offload, decode, probes, scans) run through one uniform infrastructure instead of ad-hoc per-task channels and generation counters. Key types: `JobKind`/`JobId`/`JobPhase`/`JobStatus` (published in the snapshot), `ProgressTracker`/`UnitProgress` (weighted per-unit progress + rolling log), `CancelToken`, `SpeedMeter`, `JobSupervisor` (poll/drain/cancel/shutdown), `spawn_job()`. See `job.rs` for the full API.
 
 Invariants:
-- `JobItem`/`JobFinal` are **closed payload enums**; the engine dispatcher (`engine.rs::handle_job_event`) matches exhaustively on `JobKind` (no wildcard arm — a new `JobKind` without a handler is a compile error). A payload that does not match its kind is logged and dropped, never silently ignored.
+- `JobItem`/`JobFinal` are **closed payload enums**; the engine dispatcher (`engine.rs::handle_job_event`) matches exhaustively on `JobKind` (no wildcard arm — a new `JobKind` without a handler is a compile error). A payload that does not match its kind is logged, dropped and **raised as an engine-owned alert** (never silently ignored).
+- **Internal faults raise alerts** (`fault.rs`, `AppStateSnapshot.alerts`): a worker panic, a job returning `JobError::Internal` (`JobOutcome::Failed { cause: JobFailureCause::Invariant }`), a `JobFinal`/`JobItem` that does not match its `JobKind`, or an unhandled converter command each raise an `AlertList` entry that **stays until the GUI dismisses it** (`GuiCommand::Alert(AlertCommand::Dismiss(id) | DismissAll)`). Only these typed classes are labelled the app's own fault — classification never reads error text, and ordinary worker failures (`JobFailureCause::Worker`) raise nothing. Repeated faults of the same `FaultKind` aggregate into one alert with an `occurrences` count.
 - `spawn_job()` guarantees a `JobEvent::Finished` emission (even on panic, via `catch_unwind`) and captures the `ProgressTracker` log into `JobOutcome`.
 - **Stale-result gating**: the engine tracks the active `JobId` per kind; `Finished` events from superseded jobs are discarded.
 - Cancellation is the typed `JobError::Cancelled` variant, never an error string (Error-Handling R2).
@@ -97,10 +98,10 @@ The engine is the **sole source of truth** for all application state. GUIs hold 
 3. Next tick: engine publishes the updated `AppStateSnapshot` via `ArcSwap`
 4. GUI reads the latest snapshot and re-renders
 
-`GuiCommand` categories: transport, timecode/FPS, audio (device/routing/volume/beep), clapper metadata, theme, logs, LTC decode, converter (fine-grained setter per option), offload, durations, steppers, shutdown — see `command.rs` for the full enum.
+`GuiCommand` categories: transport, timecode/FPS, audio (device/routing/volume/beep), clapper metadata, theme, logs, LTC decode, converter (fine-grained setter per option), offload, fault alerts (dismiss), durations, steppers, shutdown — see `command.rs` for the full enum.
 
 ### AppStateSnapshot
-Published each tick as `Arc<ArcSwap<AppStateSnapshot>>`; GUIs `state.load()` lock-free, no queue management. Field groups (see `state.rs`): generation counter; transport; FPS; audio routing + device state; clapper metadata + clap log + monotonic `clap_seq` clap trigger; theme; per-subsystem status channels; decode state; video probe info; per-clip LTC group results; `ffmpeg_caps` (engine-owned, async); unified job status map (`jobs: HashMap<JobKind, JobStatus>`); offload snapshot. Clap flash/arm animation values are **GUI-local**: the engine only bumps `clap_seq` — ltc-gui samples decay curves in `clap_anim.rs`, ltc-slint animates declaratively off a one-shot `flash-strike` trigger.
+Published each tick as `Arc<ArcSwap<AppStateSnapshot>>`; GUIs `state.load()` lock-free, no queue management. Field groups (see `state.rs`): generation counter; transport; FPS; audio routing + device state; clapper metadata + clap log + monotonic `clap_seq` clap trigger; theme; per-subsystem status channels; decode state; video probe info; per-clip LTC group results; `ffmpeg_caps` (engine-owned, async); unified job status map (`jobs: HashMap<JobKind, JobStatus>`); offload snapshot; fault alerts (`alerts: Vec<FaultAlert>`). Clap flash/arm animation values are **GUI-local**: the engine only bumps `clap_seq` — ltc-gui samples decay curves in `clap_anim.rs`, ltc-slint animates declaratively off a one-shot `flash-strike` trigger.
 
 ### Engine Thread Loop
 ~25 fps (40 ms ticks) — `engine.rs::engine_main`; loop-carried mutable state lives in the `EngineLoopState` struct (not separate locals):
