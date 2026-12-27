@@ -1446,6 +1446,13 @@ pub fn run_offload_copy_job_with(
             .to_path_buf();
 
         if let Err(e) = std::fs::create_dir_all(&dest_parent_dev) {
+            warn!(
+                "Offload device '{}' ({}): failed to create destination dir '{}': {}",
+                name,
+                dev_idx,
+                dest_parent_dev.display(),
+                e
+            );
             dev_unit.set_state(UnitState::Failed);
             dev_unit.set_message(format!("Failed to create directory: {}", e));
             continue;
@@ -1505,11 +1512,16 @@ pub fn run_offload_copy_job_with(
                         cap_in_flight(dev_done_bytes, dev_bytes_total),
                         dev_bytes_total,
                     );
-                    if verify_copy(&item.src, &item.dst, &verify_mode).is_ok() {
-                        // Fraction is already byte-exact; nothing more to do.
-                    } else {
+                    if let Err(reason) = verify_copy(&item.src, &item.dst, &verify_mode) {
+                        warn!(
+                            "Offload device '{}' [{}/{}] verify failed for '{}': {}",
+                            name,
+                            item_idx + 1,
+                            dev_total,
+                            item.dst.display(),
+                            reason
+                        );
                         let msg = format!("Verify failed: {}", item.dst.display());
-                        warn!("{}", msg);
                         dev_unit.set_state(UnitState::Failed);
                         dev_unit.set_message(msg);
                         dev_ok = false;
@@ -1521,6 +1533,15 @@ pub fn run_offload_copy_job_with(
                     break;
                 }
                 Err(CopyError::Io(e)) => {
+                    warn!(
+                        "Offload device '{}' [{}/{}] copy error ('{}' -> '{}'): {}",
+                        name,
+                        item_idx + 1,
+                        dev_total,
+                        item.src.display(),
+                        item.dst.display(),
+                        e
+                    );
                     dev_unit.set_state(UnitState::Failed);
                     dev_unit.set_message(format!("Copy error: {}", e));
                     dev_ok = false;
