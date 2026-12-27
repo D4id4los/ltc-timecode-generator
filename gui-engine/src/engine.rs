@@ -2602,10 +2602,25 @@ fn on_offload_copy_finished(els: &mut EngineLoopState, outcome: JobOutcome, payl
             }
         }
     }
-    els.current.status.set_offload(format!(
-        "Offload complete: {} device(s) copied",
-        completed_devices.len(),
-    ));
+    let failed_count = els.current
+        .offload
+        .run_summary
+        .as_ref()
+        .map(|s| s.failed_devices.len())
+        .unwrap_or(0);
+    let status_msg = if failed_count > 0 {
+        format!(
+            "Offload complete: {} copied, {} failed",
+            completed_devices.len(),
+            failed_count,
+        )
+    } else {
+        format!(
+            "Offload complete: {} device(s) copied",
+            completed_devices.len(),
+        )
+    };
+    els.current.status.set_offload(status_msg);
 }
 
 fn on_ltc_decode_finished(els: &mut EngineLoopState, outcome: JobOutcome, payload: JobFinal) {

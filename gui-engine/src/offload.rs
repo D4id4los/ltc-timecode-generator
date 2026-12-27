@@ -1436,6 +1436,11 @@ pub fn run_offload_copy_job_with(
 
         let name = &device_names[dev_idx];
         let dev_unit = ctx.progress.unit(dev_idx);
+        if plans.is_empty() {
+            dev_unit.set_state(UnitState::Skipped);
+            dev_unit.set_message("No files selected");
+            continue;
+        }
         dev_unit.set_state(UnitState::Running);
         dev_unit.set_message(format!("Starting device '{}'…", name));
 
@@ -3341,5 +3346,41 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
             "plainly completed device should have an empty message, got: {:?}",
             units[0].message
         );
+    }
+
+    #[test]
+    fn unselected_device_is_skipped_not_completed() {
+        let dir = TempDir::new().unwrap();
+        let src_a = dir.path().join("a.wav");
+        let dst_a = dir.path().join("out/A/a.wav");
+        fs::write(&src_a, b"hello").unwrap();
+
+        let (ctx, _rx) = test_job_context();
+        let plans = vec![
+            vec![CopyPlanItem {
+                src: src_a,
+                dst: dst_a,
+                size: 5,
+            }],
+            Vec::new(),
+        ];
+        let res = run_offload_copy_job_with(
+            &ctx,
+            plans,
+            vec!["A".to_string(), "B".to_string()],
+            dir.path().join("out"),
+            &mut copy_file,
+        );
+        assert!(matches!(
+            res,
+            Ok(JobFinal::OffloadCopy {
+                completed_devices,
+                ..
+            }) if completed_devices == vec!["A".to_string()]
+        ));
+        let units = ctx.progress.snapshot().units;
+        assert_eq!(units.len(), 2);
+        assert_eq!(units[0].state, UnitState::Done);
+        assert_eq!(units[1].state, UnitState::Skipped);
     }
 }
