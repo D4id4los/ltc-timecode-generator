@@ -791,6 +791,7 @@ mod tests {
             selected_bytes,
             issues: Vec::new(),
             volume_dirty: None,
+        identity: None,
         }
     }
 

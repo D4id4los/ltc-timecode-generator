@@ -1598,6 +1598,7 @@ mod tests {
             selected_bytes: 0,
             issues: Vec::new(),
             volume_dirty: None,
+        identity: None,
         };
         for p in paths {
             card.files.push(gui_engine::offload::OffloadFileInfo {

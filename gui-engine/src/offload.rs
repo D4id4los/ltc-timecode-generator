@@ -370,6 +370,73 @@ pub struct ScanOutcome {
     pub issues: Vec<OffloadScanIssue>,
 }
 
+/// Volume identity of a mounted card, used to detect a swapped card before copying.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardIdentity {
+    /// Device id (`MetadataExt::dev()`) on Unix, volume serial on Windows.
+    pub volume_id: u64,
+    /// Optional block device path on Linux (e.g. `/dev/sdc1`).
+    pub source_device: Option<String>,
+}
+
+/// Probe the current volume identity of `mount` (best-effort).
+pub fn probe_card_identity(mount: &Path) -> Option<CardIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(mount).ok()?;
+        Some(CardIdentity {
+            volume_id: meta.dev(),
+            source_device: None,
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+        let wide: Vec<u16> = mount
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut serial: u32 = 0;
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut serial,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok != 0 {
+            Some(CardIdentity {
+                volume_id: serial as u64,
+                source_device: None,
+            })
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = mount;
+        None
+    }
+}
+
+/// Per-device copy specification for [`run_offload_copy_job_for_devices`].
+#[derive(Debug, Clone)]
+pub struct DeviceCopySpec {
+    pub name: String,
+    pub plans: Vec<CopyPlanItem>,
+    pub mount_root: Option<PathBuf>,
+    pub expected_identity: Option<CardIdentity>,
+}
+
 /// Information about a detected media card.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SdCardInfo {
@@ -397,6 +464,8 @@ pub struct SdCardInfo {
     pub issues: Vec<OffloadScanIssue>,
     /// Whether the volume's dirty bit is set (Windows `FSCTL_IS_VOLUME_DIRTY`).
     pub volume_dirty: Option<bool>,
+    /// Volume identity captured at scan time (None in synthetic test fixtures).
+    pub identity: Option<CardIdentity>,
 }
 
 /// Per-device copy totals captured from the plans at `StartOffload`.
@@ -1121,6 +1190,7 @@ fn classify_mount(mount: &Path, _label_source: &Path, deadline: Instant) -> Opti
         selected_bytes: 0,
         issues: outcome.issues,
         volume_dirty: None,
+        identity: probe_card_identity(mount),
     })
 }
 
@@ -1976,7 +2046,33 @@ pub fn run_offload_copy_job_with_options(
     options: &CopyJobOptions,
     sleep_fn: &mut dyn FnMut(Duration),
 ) -> Result<JobFinal, JobError> {
+    let devices = device_names
+        .into_iter()
+        .zip(device_plans)
+        .map(|(name, plans)| DeviceCopySpec {
+            name,
+            plans,
+            mount_root: None,
+            expected_identity: None,
+        })
+        .collect();
+    run_offload_copy_job_for_devices(ctx, devices, dest_parent, copy_file_fn, options, sleep_fn)
+}
+
+/// Per-device copy runner with mount-root and card-identity verification
+/// before each device is copied.
+pub fn run_offload_copy_job_for_devices(
+    ctx: &JobContext,
+    devices: Vec<DeviceCopySpec>,
+    dest_parent: std::path::PathBuf,
+    copy_file_fn: CopyFileFn<'_>,
+    options: &CopyJobOptions,
+    sleep_fn: &mut dyn FnMut(Duration),
+) -> Result<JobFinal, JobError> {
     ctx.cancel.check()?;
+
+    let device_plans: Vec<Vec<CopyPlanItem>> = devices.iter().map(|d| d.plans.clone()).collect();
+    let device_names: Vec<String> = devices.iter().map(|d| d.name.clone()).collect();
 
     let grand_total: u64 = device_plans
         .iter()
@@ -2000,18 +2096,59 @@ pub fn run_offload_copy_job_with_options(
     let mut speed_meter = crate::job::SpeedMeter::new();
     let mut cumulative_bytes: u64 = 0;
 
-    for (dev_idx, plans) in device_plans.iter().enumerate() {
+    for (dev_idx, spec) in devices.iter().enumerate() {
         if ctx.cancel.is_cancelled() {
             break;
         }
 
-        let name = &device_names[dev_idx];
+        let name = &spec.name;
+        let plans = &spec.plans;
         let dev_unit = ctx.progress.unit(dev_idx);
         if plans.is_empty() {
             dev_unit.set_state(UnitState::Skipped);
             dev_unit.set_message("No files selected");
             continue;
         }
+
+        // Pre-device card presence and identity check.
+        if let Some(ref root) = spec.mount_root {
+            if !root.exists() {
+                let err = CopyError::CardGone(format!("{} is no longer mounted", root.display()));
+                warn!("Offload device '{}' skipped: {}", name, err);
+                failures.push(OffloadFileFailure {
+                    device: name.clone(),
+                    src: plans[0].src.clone(),
+                    dst: plans[0].dst.clone(),
+                    error: err.clone(),
+                });
+                dev_unit.set_state(UnitState::Failed);
+                dev_unit.set_message(err.user_message());
+                continue;
+            }
+            if let Some(ref expected) = spec.expected_identity {
+                if let Some(actual) = probe_card_identity(root) {
+                    if &actual != expected {
+                        let err = CopyError::CardSwapped(format!(
+                            "{} changed identity (expected {:#x}, found {:#x})",
+                            root.display(),
+                            expected.volume_id,
+                            actual.volume_id
+                        ));
+                        warn!("Offload device '{}' skipped: {}", name, err);
+                        failures.push(OffloadFileFailure {
+                            device: name.clone(),
+                            src: plans[0].src.clone(),
+                            dst: plans[0].dst.clone(),
+                            error: err.clone(),
+                        });
+                        dev_unit.set_state(UnitState::Failed);
+                        dev_unit.set_message(err.user_message());
+                        continue;
+                    }
+                }
+            }
+        }
+
         dev_unit.set_state(UnitState::Running);
         dev_unit.set_message(format!("Starting device '{}'…", name));
 
@@ -2371,6 +2508,7 @@ mod tests {
             selected: select,
             issues: Vec::new(),
             volume_dirty: None,
+        identity: None,
         }
     }
 
@@ -4941,5 +5079,69 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         ));
         assert_eq!(copy_calls, 0, "identical existing copy must be skipped");
         assert!(!out.join("C0001 (2).WAV").exists());
+    }
+
+    #[test]
+    fn card_identity_detects_swapped_card_and_missing_mount() {
+        let dir = TempDir::new().unwrap();
+        let mount_a = dir.path().join("card_a");
+        let mount_b = dir.path().join("card_b");
+        let out = dir.path().join("out");
+        fs::create_dir_all(&mount_a).unwrap();
+        fs::create_dir_all(&mount_b).unwrap();
+        let fa = mount_a.join("a.wav");
+        let fb = mount_b.join("b.wav");
+        fs::write(&fa, b"aaaa").unwrap();
+        fs::write(&fb, b"bbbb").unwrap();
+
+        let id_b = probe_card_identity(&mount_b).expect("probe_card_identity should succeed");
+
+        let devices = vec![
+            DeviceCopySpec {
+                name: "A".to_string(),
+                plans: vec![CopyPlanItem {
+                    src: fa,
+                    dst: out.join("A/a.wav"),
+                    size: 4,
+                }],
+                mount_root: Some(dir.path().join("card_a_removed")),
+                expected_identity: None,
+            },
+            DeviceCopySpec {
+                name: "B".to_string(),
+                plans: vec![CopyPlanItem {
+                    src: fb,
+                    dst: out.join("B/b.wav"),
+                    size: 4,
+                }],
+                mount_root: Some(mount_b),
+                expected_identity: Some(CardIdentity {
+                    volume_id: id_b.volume_id.wrapping_add(1),
+                    source_device: None,
+                }),
+            },
+        ];
+
+        let opts = CopyJobOptions::default();
+        let (ctx, _rx) = test_job_context();
+        let res = run_offload_copy_job_for_devices(
+            &ctx,
+            devices,
+            out,
+            &mut copy_file,
+            &opts,
+            &mut |_| {},
+        );
+        assert!(matches!(
+            res,
+            Ok(JobFinal::OffloadCopy {
+                completed_devices,
+                failures,
+                ..
+            }) if completed_devices.is_empty()
+                && failures.len() == 2
+                && matches!(failures[0].error, CopyError::CardGone(_))
+                && matches!(failures[1].error, CopyError::CardSwapped(_))
+        ));
     }
 }
