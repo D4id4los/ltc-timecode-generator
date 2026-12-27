@@ -130,6 +130,21 @@ mod tests {
         assert_ne!(debug_log_scroll(), clap_log_scroll());
     }
 
+    /// The fault widgets can all be co-visible in one frame (alert bar
+    /// above the root ScrollArea, the report window open, its preview
+    /// ScrollArea inside it, the debug-log window open beside them).
+    #[test]
+    fn fault_salts_differ_from_each_other_and_their_neighbours() {
+        let (bar, window, preview) = (alert_bar(), report_window(), report_preview_scroll());
+        assert_ne!(bar, window);
+        assert_ne!(bar, preview);
+        assert_ne!(window, preview);
+        for salt in [bar, window, preview] {
+            assert_ne!(salt, root_scroll());
+            assert_ne!(salt, debug_log_scroll());
+        }
+    }
+
     #[test]
     fn offload_card_salts_differ_across_cards() {
         use std::path::Path;
