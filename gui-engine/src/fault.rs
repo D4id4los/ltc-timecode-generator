@@ -363,18 +363,41 @@ pub fn redact(text: &str, redactions: &[(String, String)]) -> String {
         })
 }
 
+/// One path, plus every spelling another system's tool output can
+/// produce for it. A backslash path (Windows) lives on a case-insensitive
+/// filesystem and is also written with forward slashes by some tools, so
+/// it gains the swapped spelling and the all-lowercase forms; a POSIX
+/// path is case-sensitive and has no second spelling, so it stays
+/// verbatim. Every rule stays verbatim and path-aware in `redact`.
+fn push_path_spellings(rules: &mut Vec<(String, String)>, path: &str, to: &str) {
+    let push = |rules: &mut Vec<(String, String)>, candidate: String| {
+        if rules.iter().all(|(from, _)| from != &candidate) {
+            rules.push((candidate, to.to_string()));
+        }
+    };
+    push(rules, path.to_string());
+    if path.contains('\\') {
+        let swapped = path.replace('\\', "/");
+        push(rules, swapped.clone());
+        push(rules, path.to_lowercase());
+        push(rules, swapped.to_lowercase());
+    }
+}
+
 /// Redaction rules for a home directory and a user name: the home
-/// directory → `<HOME>`, and the user's media mounts `/media/<user>` and
-/// `/run/media/<user>` → `<USER>`. Path-shaped only — a bare user name is
-/// never replaced, because short names such as `dev` occur inside
-/// ordinary words.
+/// directory → `<HOME>` (in every spelling another system's tool output
+/// produces — see `push_path_spellings`), and the user's media mounts
+/// `/media/<user>` and `/run/media/<user>` (Linux) plus `/Volumes/<user>`
+/// (macOS) → `<USER>`. Path-shaped only — a bare user name is never
+/// replaced, because short names such as `dev` occur inside ordinary
+/// words.
 pub fn default_redactions_with(home: Option<&Path>, user: Option<&str>) -> Vec<(String, String)> {
     let mut rules = Vec::new();
     if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
-        rules.push((home.display().to_string(), HOME_PLACEHOLDER.to_string()));
+        push_path_spellings(&mut rules, &home.display().to_string(), HOME_PLACEHOLDER);
     }
     if let Some(user) = user.filter(|u| !u.is_empty()) {
-        for prefix in ["/media/", "/run/media/"] {
+        for prefix in ["/media/", "/run/media/", "/Volumes/"] {
             rules.push((
                 format!("{prefix}{user}"),
                 format!("{prefix}{USER_PLACEHOLDER}"),
@@ -1160,6 +1183,30 @@ mod tests {
         );
         assert!(default_redactions_with(None, None).is_empty());
         assert!(default_redactions_with(Some(Path::new("")), Some("")).is_empty());
+    }
+
+    /// A Windows-style home must be redacted in every spelling other
+    /// systems' tool output produces: the forward-slash form and the
+    /// all-lowercase forms (the filesystem is case-insensitive). Owner
+    /// decision 2026-12-27: redact reliably across systems.
+    #[test]
+    fn windows_home_spellings_are_redacted() {
+        let rules = default_redactions_with(Some(Path::new("C:\\Users\\dev")), Some("dev"));
+        let text = redact(
+            "C:\\Users\\dev\\a.wav C:/Users/dev/b.wav c:\\users\\dev\\c.wav c:/users/dev/d.wav",
+            &rules,
+        );
+        assert_eq!(text.matches(HOME_PLACEHOLDER).count(), 4);
+        assert!(!text.to_lowercase().contains("users"));
+    }
+
+    /// macOS mounts user-named volumes under `/Volumes`; the owner
+    /// decision covers them like the Linux media mounts.
+    #[test]
+    fn volumes_mount_is_redacted_like_the_media_mounts() {
+        let rules = default_redactions_with(None, Some("dev"));
+        let text = redact("/Volumes/dev/card/a.wav", &rules);
+        assert_eq!(text, "/Volumes/<USER>/card/a.wav");
     }
 
     #[test]
