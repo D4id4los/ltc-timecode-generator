@@ -247,10 +247,12 @@ fn unescape_message(escaped: &str) -> String {
             '\\' => match chars.next() {
                 Some('n') => message.push('\n'),
                 Some('\\') => message.push('\\'),
-                _ => {
+                // Not an escape: keep the backslash and what follows it.
+                Some(next) => {
                     message.push('\\');
-                    message.push(ch);
+                    message.push(next);
                 }
+                None => message.push('\\'),
             },
             _ => message.push(ch),
         }
@@ -501,6 +503,37 @@ mod tests {
             .find(|l| l.starts_with("message: "))
             .expect("message key");
         assert_eq!(message_line, "message: line one\\nline two \\\\ tail");
+    }
+
+    #[test]
+    fn crash_report_preserves_an_unknown_escape_sequence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("crash-foreign.txt");
+        std::fs::write(
+            &path,
+            "LTC Timecode Generator crash report\nversion: 9.8.7\nbuild: test\nos: plan9 risc-v\n\
+             time: 2023-11-14T22:13:20+00:00\nthread: t\nlocation: a.rs:1:2\n\
+             message: a\\qb \\ tail\nbacktrace:\nframe 0\n",
+        )
+        .expect("write");
+        let info = load_crash_report(&path).expect("load");
+        assert_eq!(info.message, "a\\qb \\ tail");
+        assert_eq!(info.backtrace, "frame 0");
+    }
+
+    #[test]
+    fn crash_report_rejects_a_second_time_line_after_the_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("crash-forged.txt");
+        std::fs::write(
+            &path,
+            "LTC Timecode Generator crash report\nversion: 9.8.7\nbuild: test\nos: plan9 risc-v\n\
+             time: 2023-11-14T22:13:20+00:00\nthread: t\nlocation: a.rs:1:2\n\
+             message: m\ntime: 2023-11-14T22:13:20+00:00\nbacktrace:\nframe 0\n",
+        )
+        .expect("write");
+        let err = load_crash_report(&path).expect_err("the header is not closed by backtrace:");
+        assert!(matches!(&err, CrashReportError::Malformed { line, .. } if *line == 9));
     }
 
     #[test]
