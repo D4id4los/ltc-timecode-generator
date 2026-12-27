@@ -83,6 +83,10 @@ pub enum GuiCommand {
     /// Manage offload state in the engine.
     Offload(OffloadCommand),
 
+    // ── Fault alerts (engine-owned) ────────────────────────────────────
+    /// Dismiss engine-owned fault alerts.
+    Alert(AlertCommand),
+
     // ── Recording sessions (engine-owned) ──────────────────────────────
     /// Manage the recording-session lifecycle (create/load/close/gap).
     Session(SessionCommand),
@@ -183,6 +187,16 @@ pub enum ConverterCommand {
     StartConversion,
     /// Cancel an in-flight conversion.
     CancelConversion,
+}
+
+/// Commands for the engine-owned fault-alert list. Alerts are raised by
+/// the engine only (never by a GUI); GUIs can only dismiss them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertCommand {
+    /// Dismiss the alert with this id (unknown ids are ignored).
+    Dismiss(u64),
+    /// Dismiss every alert.
+    DismissAll,
 }
 
 /// Commands for the engine-owned offload / file-ingestion subsystem.

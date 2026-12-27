@@ -493,6 +493,10 @@ pub struct AppStateSnapshot {
     // Engine-owned offload / file-ingestion state
     pub offload: OffloadSnapshot,
 
+    /// Fault alerts raised by the engine (internal faults, previous
+    /// crashes). Each stays until the GUI sends a dismiss command.
+    pub alerts: Vec<crate::fault::FaultAlert>,
+
     // Recording session (engine-owned; see `config::SessionRecord`)
     /// Currently active session, `None` until Create/Load.
     pub session: Option<ActiveSessionView>,
@@ -581,6 +585,7 @@ impl AppStateSnapshot {
                 ltc_source_warning: None,
             },
             offload: OffloadSnapshot::initial(),
+            alerts: Vec::new(),
             session: None,
             available_sessions: Vec::new(),
             session_conversion: SessionConversionSnapshot::default(),

@@ -57,6 +57,30 @@ impl FaultKind {
         }
     }
 
+    /// One-line, user-facing description of the fault.
+    pub fn summary(&self) -> String {
+        match self {
+            FaultKind::JobPanic { job } => format!(
+                "A background job ({job:?}) crashed. This is a bug in the app, not something you did."
+            ),
+            FaultKind::JobInvariant { job } => format!(
+                "A background job ({job:?}) hit an internal error. This is a bug in the app, not something you did."
+            ),
+            FaultKind::PayloadMismatch { job, .. } => format!(
+                "A background job ({job:?}) returned an unexpected result. This is a bug in the app, not something you did."
+            ),
+            FaultKind::UnhandledItem { job } => format!(
+                "A background job ({job:?}) sent an update the app does not handle. This is a bug in the app, not something you did."
+            ),
+            FaultKind::UnhandledCommand { module } => format!(
+                "The {module} received a command it does not handle. This is a bug in the app, not something you did."
+            ),
+            FaultKind::PreviousCrash { .. } => {
+                "The app crashed during its last run. The crash report is available to copy.".to_string()
+            }
+        }
+    }
+
     pub fn class(&self) -> FaultClass {
         match self {
             FaultKind::PreviousCrash { .. } => FaultClass::External,

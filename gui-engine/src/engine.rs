@@ -20,6 +20,8 @@ use crate::converter::{
     ConverterSettings, FfmpegCapabilities, LtcSourceGuardInput, LtcSourceIssue, ReadinessInput,
     RecordingType,
 };
+use crate::fault::AlertList;
+use crate::fault::{FaultKind, PayloadStage, MAX_DETAIL_CHARS};
 use crate::ffprobe::VideoAudioProbe;
 use crate::hw_cache;
 use crate::job::CancelToken;
@@ -187,6 +189,9 @@ struct EngineLoopState {
     /// (set by SelectRecording, cleared by SelectFolder, applied when the
     /// scan result arrives).
     pending_recording: Option<usize>,
+    /// Engine-owned fault alerts (see `fault.rs`); mirrored into
+    /// `current.alerts` by `sync_alerts` right before publication.
+    alerts: AlertList,
     /// Publish-gating: last snapshot stored into the ArcSwap.  Idle ticks
     /// produce a byte-identical snapshot, so the clone + store is
     /// skipped until something actually changes.
@@ -232,6 +237,7 @@ impl EngineLoopState {
     fn new(initial: AppStateSnapshot) -> Self {
         EngineLoopState {
             current: initial,
+            alerts: AlertList::new(),
             last_tick: Instant::now(),
             recovery_attempts: 0,
             beep_recovery_attempts: 0,
@@ -404,6 +410,7 @@ fn engine_main_loop(
         //    bumps `clapper.clap_seq` in `cmd_clap`; no per-tick decay.)
         els.current.audio_recovery_attempts = els.recovery_attempts;
         els.current.beep_recovery_attempts = els.beep_recovery_attempts;
+        sync_alerts(&mut els);
         publish_if_changed(&mut els, &state);
 
         // 5. Sleep until next tick
@@ -470,6 +477,8 @@ fn process_command(
 ) {
     match cmd {
         GuiCommand::StartLtc => cmd_start_ltc(core, els, event_tx),
+
+        GuiCommand::Alert(cmd) => handle_alert_command(cmd, els),
 
         GuiCommand::StopLtc => {
             // Stamp the emitted TC while is_playing still holds true (the
@@ -1132,6 +1141,10 @@ fn handle_converter_command(
                 recompute_converter_derived(&mut els.current);
             } else {
                 warn!("Unhandled converter command: {:?}", other);
+                let fault = FaultKind::UnhandledCommand {
+                    module: "converter",
+                };
+                raise_fault(els, fault.clone(), fault.summary(), format!("{other:?}"));
             }
         }
     }
@@ -2127,6 +2140,72 @@ fn apply_ffmpeg_probe_result(current: &mut AppStateSnapshot, caps: FfmpegCapabil
 /// spawned are also stale (defensive). Stale-result gating: without this,
 /// a cancelled job's late Finished event would clobber the state written
 /// by its replacement.
+/// Record a job's internal failure as an engine-owned alert. Worker
+/// failures are shown through the job status and raise nothing; only a
+/// panic or an invariant violation (typed through `JobFailureCause`) is the
+/// app's own fault.
+fn note_job_failure(els: &mut EngineLoopState, kind: JobKind, outcome: &JobOutcome) {
+    let (fault, detail) = match outcome {
+        JobOutcome::Failed {
+            cause: job::JobFailureCause::Panic,
+            log,
+            ..
+        } => (FaultKind::JobPanic { job: kind }, log.clone()),
+        JobOutcome::Failed {
+            cause: job::JobFailureCause::Invariant,
+            error,
+            ..
+        } => (FaultKind::JobInvariant { job: kind }, error.clone()),
+        _ => return,
+    };
+    raise_fault(els, fault.clone(), fault.summary(), detail);
+}
+
+/// A `JobFinal` that does not belong to its `JobKind`: by the job system's
+/// own design always a bug. Keeps the log line and raises an alert; the
+/// caller keeps deciding how to proceed.
+fn report_unexpected_payload(
+    els: &mut EngineLoopState,
+    kind: JobKind,
+    stage: PayloadStage,
+    payload: &JobFinal,
+) {
+    warn!(
+        "JobKind::{kind:?} {stage:?} with unexpected payload: {:?}",
+        payload
+    );
+    let fault = FaultKind::PayloadMismatch { job: kind, stage };
+    raise_fault(els, fault.clone(), fault.summary(), format!("{payload:?}"));
+}
+
+/// Raise an engine-owned alert (aggregating per `FaultKind`) and log it.
+fn raise_fault(els: &mut EngineLoopState, kind: FaultKind, summary: String, detail: String) -> u64 {
+    let detail = detail.chars().take(MAX_DETAIL_CHARS).collect::<String>();
+    let id = els
+        .alerts
+        .raise(kind.clone(), summary, detail, std::time::SystemTime::now());
+    error!("Fault alert {id} raised: {kind}");
+    id
+}
+
+/// Mirror the alert list into the snapshot (right before publication).
+fn sync_alerts(els: &mut EngineLoopState) {
+    els.current.alerts = els.alerts.alerts().to_vec();
+}
+
+fn handle_alert_command(cmd: crate::command::AlertCommand, els: &mut EngineLoopState) {
+    use crate::command::AlertCommand;
+    match cmd {
+        AlertCommand::Dismiss(id) => {
+            els.alerts.dismiss(id);
+        }
+        AlertCommand::DismissAll => {
+            els.alerts.dismiss_all();
+        }
+    }
+    sync_alerts(els);
+}
+
 fn job_event_is_stale(
     latest_job: &std::collections::HashMap<JobKind, job::JobId>,
     event: &JobEvent,
@@ -2145,21 +2224,26 @@ fn handle_job_event(els: &mut EngineLoopState, supervisor: &mut JobSupervisor, e
             outcome,
             payload,
             ..
-        } => match kind {
-            JobKind::Conversion => on_conversion_finished(els, outcome, payload),
-            JobKind::FfmpegCapProbe => on_ffmpeg_caps_finished(els, supervisor, outcome, payload),
-            JobKind::HwValidate => on_hw_validate_finished(els, outcome, payload),
-            JobKind::FolderScan => on_folder_scan_finished(els, supervisor, outcome, payload),
-            JobKind::VideoProbe => on_video_probe_finished(els, outcome, payload),
-            JobKind::OffloadScan => on_offload_scan_finished(els, supervisor, outcome, payload),
-            JobKind::DurationProbe => on_duration_probe_finished(els, outcome, payload),
-            JobKind::OffloadCopy => on_offload_copy_finished(els, outcome, payload),
-            JobKind::LtcDecode => on_ltc_decode_finished(els, outcome, payload),
-            JobKind::LtcGroupDecode => on_group_decode_finished(els, outcome, payload),
-            JobKind::ClipProbe => on_clip_probes_finished(els, outcome, payload),
-            JobKind::SessionPreflight => on_session_preflight_finished(els, outcome, payload),
-            JobKind::SessionConversion => on_session_conversion_finished(els, outcome, payload),
-        },
+        } => {
+            note_job_failure(els, kind, &outcome);
+            match kind {
+                JobKind::Conversion => on_conversion_finished(els, outcome, payload),
+                JobKind::FfmpegCapProbe => {
+                    on_ffmpeg_caps_finished(els, supervisor, outcome, payload)
+                }
+                JobKind::HwValidate => on_hw_validate_finished(els, outcome, payload),
+                JobKind::FolderScan => on_folder_scan_finished(els, supervisor, outcome, payload),
+                JobKind::VideoProbe => on_video_probe_finished(els, outcome, payload),
+                JobKind::OffloadScan => on_offload_scan_finished(els, supervisor, outcome, payload),
+                JobKind::DurationProbe => on_duration_probe_finished(els, outcome, payload),
+                JobKind::OffloadCopy => on_offload_copy_finished(els, outcome, payload),
+                JobKind::LtcDecode => on_ltc_decode_finished(els, outcome, payload),
+                JobKind::LtcGroupDecode => on_group_decode_finished(els, outcome, payload),
+                JobKind::ClipProbe => on_clip_probes_finished(els, outcome, payload),
+                JobKind::SessionPreflight => on_session_preflight_finished(els, outcome, payload),
+                JobKind::SessionConversion => on_session_conversion_finished(els, outcome, payload),
+            }
+        }
         JobEvent::Item { kind, item, .. } => match (kind, item) {
             (JobKind::DurationProbe, JobItem::DurationResult { path, secs }) => {
                 on_duration_result(els, path, secs);
@@ -2169,6 +2253,8 @@ fn handle_job_event(els: &mut EngineLoopState, supervisor: &mut JobSupervisor, e
             }
             (kind, item) => {
                 warn!("Unhandled job item event for kind {:?}: {:?}", kind, item);
+                let fault = FaultKind::UnhandledItem { job: kind };
+                raise_fault(els, fault.clone(), fault.summary(), format!("{item:?}"));
             }
         },
     }
@@ -2186,10 +2272,7 @@ fn on_conversion_finished(els: &mut EngineLoopState, outcome: JobOutcome, payloa
             Some(encoder_used)
         }
         (JobOutcome::Succeeded { .. }, other) => {
-            warn!(
-                "JobKind::Conversion succeeded with unexpected payload: {:?}",
-                other
-            );
+            report_unexpected_payload(els, JobKind::Conversion, PayloadStage::Succeeded, &other);
             None
         }
         _ => None,
@@ -2266,10 +2349,9 @@ fn on_ffmpeg_caps_finished(
             warn!("FFmpeg capability probe returned no caps");
             recompute_converter_derived(&mut els.current);
         }
-        other => warn!(
-            "JobKind::FfmpegCapProbe finished with unexpected payload: {:?}",
-            other
-        ),
+        other => {
+            report_unexpected_payload(els, JobKind::FfmpegCapProbe, PayloadStage::Finished, &other);
+        }
     }
 }
 
@@ -2334,10 +2416,9 @@ fn on_hw_validate_finished(els: &mut EngineLoopState, outcome: JobOutcome, paylo
         JobFinal::FfmpegCaps { caps: None } => {
             warn!("HW validation returned no caps");
         }
-        other => warn!(
-            "JobKind::HwValidate finished with unexpected payload: {:?}",
-            other
-        ),
+        other => {
+            report_unexpected_payload(els, JobKind::HwValidate, PayloadStage::Finished, &other);
+        }
     }
 }
 
@@ -2369,10 +2450,9 @@ fn on_folder_scan_finished(
                 warn!("Discarding stale supervisor folder scan result (path mismatch)");
             }
         }
-        other => warn!(
-            "JobKind::FolderScan finished with unexpected payload: {:?}",
-            other
-        ),
+        other => {
+            report_unexpected_payload(els, JobKind::FolderScan, PayloadStage::Finished, &other);
+        }
     }
 }
 
@@ -2407,10 +2487,9 @@ fn on_video_probe_finished(els: &mut EngineLoopState, outcome: JobOutcome, paylo
                 error!("Video probe failed (job): {}", e);
             }
         },
-        other => warn!(
-            "JobKind::VideoProbe finished with unexpected payload: {:?}",
-            other
-        ),
+        other => {
+            report_unexpected_payload(els, JobKind::VideoProbe, PayloadStage::Finished, &other);
+        }
     }
 }
 
@@ -2426,10 +2505,7 @@ fn on_offload_scan_finished(
     let mut cards = match payload {
         JobFinal::OffloadScan { cards } => cards,
         other => {
-            warn!(
-                "JobKind::OffloadScan finished with unexpected payload: {:?}",
-                other
-            );
+            report_unexpected_payload(els, JobKind::OffloadScan, PayloadStage::Finished, &other);
             return;
         }
     };
@@ -2504,10 +2580,9 @@ fn on_duration_probe_finished(els: &mut EngineLoopState, outcome: JobOutcome, pa
     }
     match payload {
         JobFinal::DurationsDone => info!("Duration probe complete"),
-        other => warn!(
-            "JobKind::DurationProbe finished with unexpected payload: {:?}",
-            other
-        ),
+        other => {
+            report_unexpected_payload(els, JobKind::DurationProbe, PayloadStage::Finished, &other);
+        }
     }
 }
 
@@ -2662,10 +2737,7 @@ fn on_ltc_decode_finished(els: &mut EngineLoopState, outcome: JobOutcome, payloa
     let (result, path) = match payload {
         JobFinal::Decode { result, path } => (result, path),
         other => {
-            warn!(
-                "JobKind::LtcDecode finished with unexpected payload: {:?}",
-                other
-            );
+            report_unexpected_payload(els, JobKind::LtcDecode, PayloadStage::Finished, &other);
             return;
         }
     };
@@ -2759,9 +2831,11 @@ fn on_group_decode_finished(els: &mut EngineLoopState, outcome: JobOutcome, payl
         status.apply_outcome(&outcome);
     }
     if !matches!(payload, JobFinal::NoPayload) {
-        warn!(
-            "JobKind::LtcGroupDecode finished with unexpected payload: {:?}",
-            payload
+        report_unexpected_payload(
+            els,
+            JobKind::LtcGroupDecode,
+            PayloadStage::Finished,
+            &payload,
         );
     }
     // When the user cancelled and a new decode was spawned,
@@ -2818,10 +2892,7 @@ fn on_clip_probes_finished(els: &mut EngineLoopState, outcome: JobOutcome, paylo
             device_name,
         } => (probes, cameras, device_name),
         other => {
-            warn!(
-                "JobKind::ClipProbe finished with unexpected payload: {:?}",
-                other
-            );
+            report_unexpected_payload(els, JobKind::ClipProbe, PayloadStage::Finished, &other);
             return;
         }
     };
@@ -3412,9 +3483,11 @@ fn on_session_preflight_finished(
     }
     let JobFinal::SessionPreflight { report } = payload else {
         if !matches!(payload, JobFinal::NoPayload) {
-            warn!(
-                "JobKind::SessionPreflight finished with unexpected payload: {:?}",
-                payload
+            report_unexpected_payload(
+                els,
+                JobKind::SessionPreflight,
+                PayloadStage::Finished,
+                &payload,
             );
         }
         return;
@@ -3531,9 +3604,11 @@ fn on_session_conversion_finished(
     }
     let JobFinal::SessionConversion { summary } = payload else {
         if !matches!(payload, JobFinal::NoPayload) {
-            warn!(
-                "JobKind::SessionConversion finished with unexpected payload: {:?}",
-                payload
+            report_unexpected_payload(
+                els,
+                JobKind::SessionConversion,
+                PayloadStage::Finished,
+                &payload,
             );
         }
         return;
@@ -8129,6 +8204,221 @@ mod tests {
             &mut sup,
         );
         assert_eq!(els.current.offload.cards[0].selected_count, 0);
+    }
+
+    fn failed_outcome(cause: job::JobFailureCause) -> job::JobOutcome {
+        job::JobOutcome::Failed {
+            error: "the error".into(),
+            log: "the log".into(),
+            cause,
+        }
+    }
+
+    #[test]
+    fn panic_outcome_raises_one_alert_per_job_kind() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        let outcome = failed_outcome(job::JobFailureCause::Panic);
+        note_job_failure(&mut els, JobKind::OffloadCopy, &outcome);
+        note_job_failure(&mut els, JobKind::OffloadCopy, &outcome);
+        note_job_failure(&mut els, JobKind::Conversion, &outcome);
+
+        let alerts = els.alerts.alerts();
+        assert_eq!(alerts.len(), 2);
+        let copy = alerts
+            .iter()
+            .find(|a| {
+                a.kind
+                    == FaultKind::JobPanic {
+                        job: JobKind::OffloadCopy,
+                    }
+            })
+            .expect("JobPanic alert for OffloadCopy");
+        assert_eq!(copy.occurrences, 2);
+        assert_eq!(copy.detail, "the log");
+        assert!(alerts.iter().any(|a| a.kind
+            == FaultKind::JobPanic {
+                job: JobKind::Conversion
+            }));
+    }
+
+    #[test]
+    fn worker_failure_raises_no_alert() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        note_job_failure(
+            &mut els,
+            JobKind::OffloadCopy,
+            &failed_outcome(job::JobFailureCause::Worker),
+        );
+        assert!(els.alerts.is_empty());
+    }
+
+    #[test]
+    fn invariant_failure_raises_job_invariant_alert() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        note_job_failure(
+            &mut els,
+            JobKind::OffloadCopy,
+            &failed_outcome(job::JobFailureCause::Invariant),
+        );
+        let alerts = els.alerts.alerts();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].kind,
+            FaultKind::JobInvariant {
+                job: JobKind::OffloadCopy
+            }
+        );
+        assert_eq!(alerts[0].detail, "the error");
+    }
+
+    #[test]
+    fn payload_mismatch_raises_alert() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        let mut sup = JobSupervisor::new();
+        on_offload_scan_finished(
+            &mut els,
+            &mut sup,
+            job::JobOutcome::Succeeded { log: String::new() },
+            job::JobFinal::NoPayload,
+        );
+        let alerts = els.alerts.alerts();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].kind,
+            FaultKind::PayloadMismatch {
+                job: JobKind::OffloadScan,
+                stage: crate::fault::PayloadStage::Finished,
+            }
+        );
+    }
+
+    #[test]
+    fn expected_payloads_raise_no_alert() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        let mut sup = JobSupervisor::new();
+        on_offload_scan_finished(
+            &mut els,
+            &mut sup,
+            job::JobOutcome::Succeeded { log: String::new() },
+            job::JobFinal::OffloadScan { cards: Vec::new() },
+        );
+        // A failed job's NoPayload is the documented shape, not a mismatch.
+        on_session_preflight_finished(
+            &mut els,
+            failed_outcome(job::JobFailureCause::Worker),
+            job::JobFinal::NoPayload,
+        );
+        assert!(els.alerts.is_empty());
+    }
+
+    #[test]
+    fn unhandled_job_item_raises_alert() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        let mut sup = JobSupervisor::new();
+        let id = job::JobId(7);
+        sup.latest_job.insert(JobKind::LtcDecode, id);
+
+        handle_job_event(
+            &mut els,
+            &mut sup,
+            job::JobEvent::Item {
+                job: id,
+                kind: JobKind::LtcDecode,
+                item: job::JobItem::DurationResult {
+                    path: PathBuf::from("/x.wav"),
+                    secs: None,
+                },
+            },
+        );
+        let alerts = els.alerts.alerts();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(
+            alerts[0].kind,
+            FaultKind::UnhandledItem {
+                job: JobKind::LtcDecode
+            }
+        );
+    }
+
+    #[test]
+    fn dismiss_alert_removes_it_from_the_snapshot() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        let id = raise_fault(
+            &mut els,
+            FaultKind::JobPanic {
+                job: JobKind::Conversion,
+            },
+            "s".into(),
+            "d".into(),
+        );
+        raise_fault(
+            &mut els,
+            FaultKind::UnhandledItem {
+                job: JobKind::LtcDecode,
+            },
+            "s".into(),
+            "d".into(),
+        );
+        sync_alerts(&mut els);
+        assert_eq!(els.current.alerts.len(), 2);
+
+        handle_alert_command(crate::command::AlertCommand::Dismiss(id), &mut els);
+        sync_alerts(&mut els);
+        assert_eq!(els.current.alerts.len(), 1);
+        assert_eq!(
+            els.current.alerts[0].kind,
+            FaultKind::UnhandledItem {
+                job: JobKind::LtcDecode
+            }
+        );
+        assert_eq!(els.alerts.alerts().len(), 1);
+
+        // An unknown id dismisses nothing.
+        handle_alert_command(crate::command::AlertCommand::Dismiss(id + 100), &mut els);
+        assert_eq!(els.alerts.alerts().len(), 1);
+    }
+
+    #[test]
+    fn dismiss_all_clears_every_alert() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        raise_fault(
+            &mut els,
+            FaultKind::JobPanic {
+                job: JobKind::Conversion,
+            },
+            "s".into(),
+            "d".into(),
+        );
+        raise_fault(
+            &mut els,
+            FaultKind::UnhandledItem {
+                job: JobKind::LtcDecode,
+            },
+            "s".into(),
+            "d".into(),
+        );
+        sync_alerts(&mut els);
+        assert_eq!(els.current.alerts.len(), 2);
+
+        handle_alert_command(crate::command::AlertCommand::DismissAll, &mut els);
+        sync_alerts(&mut els);
+        assert!(els.current.alerts.is_empty());
+        assert!(els.alerts.is_empty());
+    }
+
+    #[test]
+    fn raised_alert_detail_is_truncated_to_the_cap() {
+        let mut els = test_els(AppStateSnapshot::initial());
+        raise_fault(
+            &mut els,
+            FaultKind::UnhandledCommand {
+                module: "converter",
+            },
+            "s".into(),
+            "x".repeat(crate::fault::MAX_DETAIL_CHARS + 500),
+        );
+        let alerts = els.alerts.alerts();
+        assert_eq!(alerts[0].detail.len(), crate::fault::MAX_DETAIL_CHARS);
     }
 
     #[test]

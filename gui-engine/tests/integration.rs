@@ -6,15 +6,15 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use gui_engine::command::{ConverterCommand, GuiCommand, OffloadCommand};
+use gui_engine::command::{AlertCommand, ConverterCommand, GuiCommand, OffloadCommand};
 use gui_engine::engine::{
     engine_main_with_probe, engine_main_with_seams, EngineSeams, ScanCardsFn,
 };
 use gui_engine::offload::{OffloadFileInfo, SdCardInfo};
 use gui_engine::state::AppStateSnapshot;
 use gui_engine::{
-    decode_ltc_from_wav, AudioEvent, DeviceNameSource, FfmpegCapabilities, HwDeviceCapabilities,
-    JobKind, JobPhase, LtcDecodeStatus,
+    decode_ltc_from_wav, AudioEvent, DeviceNameSource, FaultKind, FfmpegCapabilities,
+    HwDeviceCapabilities, JobKind, JobPhase, LtcDecodeStatus,
 };
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -166,6 +166,25 @@ fn spawn_engine_with_scan_seam(scan_cards: ScanCardsFn) -> TestEngine {
             };
             engine_main_with_seams(rx, state_clone, false, event_tx, seams);
         })
+        .expect("failed to spawn engine thread");
+    TestEngine {
+        tx,
+        state,
+        handle,
+        event_rx,
+    }
+}
+
+/// Spawn the engine with default seams except `scan_cards` and `offload_copy`.
+fn spawn_engine_with_seams(seams: EngineSeams) -> TestEngine {
+    init_test_config();
+    let (tx, rx) = mpsc::channel();
+    let state = Arc::new(ArcSwap::new(Arc::new(AppStateSnapshot::initial())));
+    let state_clone = Arc::clone(&state);
+    let (event_tx, event_rx) = mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name("gui-engine-seams-test".into())
+        .spawn(move || engine_main_with_seams(rx, state_clone, false, event_tx, seams))
         .expect("failed to spawn engine thread");
     TestEngine {
         tx,
@@ -1034,6 +1053,80 @@ fn card_for_existing_files(mount: &Path, device_name: &str, file_names: &[&str])
         volume_dirty: None,
         identity: None,
     }
+}
+
+/// A panicking offload copy job surfaces as an engine-owned alert that
+/// survives until the GUI dismisses it by id.
+#[test]
+fn panicking_offload_job_raises_alert_until_dismissed() {
+    let _config_lock = take_offload_config_lock();
+    let mount = make_persistent_dir("offload-panic-mount");
+    let dest = make_persistent_dir("offload-panic-dest");
+    let clip = mount.join("CLIP001.wav");
+    generate_wav(&clip, 25.0, false, 0.2, 48000);
+    let card = card_for_existing_files(&mount, "TESTCAM", &["CLIP001.wav"]);
+
+    let engine = spawn_engine_with_seams(EngineSeams {
+        ffmpeg_caps: Box::new(fake_probe),
+        scan_cards: static_scan_seam(card),
+        offload_copy: Arc::new(|_, _, _, _| panic!("probe panic")),
+        ..EngineSeams::default()
+    });
+    engine
+        .tx
+        .send(GuiCommand::Offload(OffloadCommand::ScanCards))
+        .unwrap();
+    wait_for_snapshot(&engine.state, "OffloadScan success", |s| {
+        s.jobs
+            .get(&JobKind::OffloadScan)
+            .map(|j| j.phase() == JobPhase::Succeeded)
+            .unwrap_or(false)
+    });
+    engine
+        .tx
+        .send(GuiCommand::Offload(OffloadCommand::SetParentFolder(
+            dest.clone(),
+        )))
+        .unwrap();
+    engine
+        .tx
+        .send(GuiCommand::Offload(OffloadCommand::SetAllFilesSelected(
+            0, true,
+        )))
+        .unwrap();
+    engine
+        .tx
+        .send(GuiCommand::Offload(OffloadCommand::StartOffload))
+        .unwrap();
+
+    let expected = FaultKind::JobPanic {
+        job: JobKind::OffloadCopy,
+    };
+    let snap = wait_for_snapshot(&engine.state, "JobPanic alert", |s| {
+        s.alerts.iter().any(|a| a.kind == expected)
+    });
+    let alert = snap
+        .alerts
+        .iter()
+        .find(|a| a.kind == expected)
+        .expect("JobPanic alert is present");
+    assert_eq!(alert.occurrences, 1);
+    let id = alert.id;
+    // The alert is still there on a later snapshot: nothing auto-clears it.
+    let snap = wait_for_snapshot(&engine.state, "OffloadCopy failed", |s| {
+        s.jobs
+            .get(&JobKind::OffloadCopy)
+            .map(|j| j.phase() == JobPhase::Failed)
+            .unwrap_or(false)
+    });
+    assert!(snap.alerts.iter().any(|a| a.id == id));
+
+    engine
+        .tx
+        .send(GuiCommand::Alert(AlertCommand::Dismiss(id)))
+        .unwrap();
+    wait_for_snapshot(&engine.state, "alerts dismissed", |s| s.alerts.is_empty());
+    engine.shutdown();
 }
 
 #[test]
