@@ -394,17 +394,23 @@ pub fn probe_card_identity(mount: &Path) -> Option<CardIdentity> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
-        // GetVolumeInformationW requires a trailing backslash on directory paths.
-        let mut wide: Vec<u16> = mount.as_os_str().encode_wide().collect();
-        if wide.last().copied() != Some(b'\\' as u16) {
-            wide.push(b'\\' as u16);
+        use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+        let wide: Vec<u16> = mount
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut vol_root = vec![0u16; 260];
+        let root_ok = unsafe {
+            GetVolumePathNameW(wide.as_ptr(), vol_root.as_mut_ptr(), vol_root.len() as u32)
+        };
+        if root_ok == 0 {
+            return None;
         }
-        wide.push(0);
         let mut serial: u32 = 0;
         let ok = unsafe {
             GetVolumeInformationW(
-                wide.as_ptr(),
+                vol_root.as_ptr(),
                 std::ptr::null_mut(),
                 0,
                 &mut serial,
