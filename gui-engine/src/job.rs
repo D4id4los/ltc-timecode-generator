@@ -569,12 +569,6 @@ pub enum JobFailureCause {
     Invariant,
 }
 
-impl JobFailureCause {
-    pub fn is_internal(self) -> bool {
-        matches!(self, JobFailureCause::Panic | JobFailureCause::Invariant)
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum JobOutcome {
     Succeeded {
@@ -1313,13 +1307,6 @@ mod tests {
             }
             other => panic!("expected Failed, got {:?}", other),
         }
-    }
-
-    #[test]
-    fn cause_is_internal_only_for_panic_and_invariant() {
-        assert!(JobFailureCause::Panic.is_internal());
-        assert!(JobFailureCause::Invariant.is_internal());
-        assert!(!JobFailureCause::Worker.is_internal());
     }
 
     // ── Cancelled outcome ──────────────────────────────────────────────

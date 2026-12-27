@@ -109,7 +109,7 @@ pub use fault::{
     default_redactions_with, redact, AppFacts, BuildProfile, Frontend, JobLine, ReportInput,
     ReportSubject, ISSUE_TRACKER_URL, JOB_LOG_TAIL_LINES, LOG_TAIL_LINES,
 };
-pub use fault::{AlertList, FaultAlert, FaultClass, FaultKind};
+pub use fault::{AlertList, FaultAlert, FaultKind};
 
 // Re-export offload types
 pub use offload::{

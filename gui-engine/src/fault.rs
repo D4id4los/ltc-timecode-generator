@@ -15,24 +15,6 @@ use crate::state::AppStateSnapshot;
 /// caller that raises the alert (the list stores what it is given).
 pub const MAX_DETAIL_CHARS: usize = 2000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FaultClass {
-    /// The app violated one of its own invariants, or crashed outright —
-    /// the app should never crash, so a crash counts as its fault too.
-    Internal,
-    /// Something outside the app failed (media, environment, user input).
-    External,
-}
-
-impl FaultClass {
-    pub fn raises_alert(self) -> bool {
-        match self {
-            FaultClass::Internal => true,
-            FaultClass::External => false,
-        }
-    }
-}
-
 /// Stage of the job-event handshake a mismatched payload was seen at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PayloadStage {
@@ -82,17 +64,6 @@ impl FaultKind {
             FaultKind::PreviousCrash { .. } => {
                 "The app crashed during its last run. The crash report is available to copy.".to_string()
             }
-        }
-    }
-
-    pub fn class(&self) -> FaultClass {
-        match self {
-            FaultKind::JobPanic { .. }
-            | FaultKind::JobInvariant { .. }
-            | FaultKind::PayloadMismatch { .. }
-            | FaultKind::UnhandledItem { .. }
-            | FaultKind::UnhandledCommand { .. }
-            | FaultKind::PreviousCrash { .. } => FaultClass::Internal,
         }
     }
 }
@@ -757,47 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn fault_class_raises_alert_only_for_internal() {
-        assert!(FaultClass::Internal.raises_alert());
-        assert!(!FaultClass::External.raises_alert());
-    }
-
-    /// Every kind the list can carry — one entry per `FaultKind` variant,
-    /// so a new variant without a row here fails to compile.
-    fn every_fault_kind() -> Vec<FaultKind> {
-        vec![
-            FaultKind::JobPanic {
-                job: JobKind::Conversion,
-            },
-            FaultKind::JobInvariant {
-                job: JobKind::Conversion,
-            },
-            FaultKind::PayloadMismatch {
-                job: JobKind::OffloadScan,
-                stage: PayloadStage::Finished,
-            },
-            FaultKind::UnhandledItem {
-                job: JobKind::LtcDecode,
-            },
-            FaultKind::UnhandledCommand {
-                module: "converter",
-            },
-            FaultKind::PreviousCrash {
-                path: PathBuf::from("/tmp/crash-1.txt"),
-            },
-        ]
-    }
-
-    #[test]
-    fn every_fault_kind_is_internal_and_raises_an_alert() {
-        for kind in every_fault_kind() {
-            assert_eq!(kind.class(), FaultClass::Internal, "{kind:?}");
-            assert!(kind.class().raises_alert(), "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn fault_kind_job_accessor_and_class() {
+    fn fault_kind_job_accessor() {
         let crash = FaultKind::PreviousCrash {
             path: PathBuf::from("/tmp/crash-1.txt"),
         };
@@ -817,26 +748,6 @@ mod tests {
             .job(),
             Some(JobKind::OffloadScan)
         );
-        for kind in [
-            FaultKind::JobPanic {
-                job: JobKind::Conversion,
-            },
-            FaultKind::JobInvariant {
-                job: JobKind::Conversion,
-            },
-            FaultKind::PayloadMismatch {
-                job: JobKind::OffloadScan,
-                stage: PayloadStage::Finished,
-            },
-            FaultKind::UnhandledItem {
-                job: JobKind::LtcDecode,
-            },
-            FaultKind::UnhandledCommand {
-                module: "converter",
-            },
-        ] {
-            assert_eq!(kind.class(), FaultClass::Internal);
-        }
     }
 
     // ── Report builder ──────────────────────────────────────────────────
