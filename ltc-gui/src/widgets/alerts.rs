@@ -169,8 +169,15 @@ pub fn render_report_dialog(ui: &mut Ui, state: &mut AppState) {
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ui.ctx(), |ui| {
             ui.label(text(ui, DIALOG_HINT).style(TextStyle::Description, &colors));
+            // At least the default 560x440 window (minus title bar and
+            // margins), so the note field and buttons stay on screen and
+            // the preview gets its share; grows with a user-enlarged
+            // window up to the cap.
+            ui.set_min_size(egui::vec2(520.0, 410.0));
+            let preview_h = (ui.max_rect().height().max(410.0) - 150.0).clamp(120.0, 480.0);
             egui::ScrollArea::vertical()
                 .id_salt(crate::ids::report_preview_scroll())
+                .max_height(preview_h)
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(egui::RichText::new(&dialog.preview).monospace())
@@ -320,62 +327,105 @@ fn bar_frame(colors: &ThemeColors) -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(8, 6))
 }
 
-fn alert_row(ui: &mut Ui, colors: &ThemeColors, row: &Row) -> RowAction {
+/// Laid-out width of an action button (label + padding).
+fn button_width(ui: &Ui, label: &str) -> f32 {
+    let galley = egui::WidgetText::from(
+        TextStyle::Control
+            .font_spec()
+            .bold()
+            .with(label)
+            .color(egui::Color32::PLACEHOLDER),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    );
+    galley.size().x + 2.0 * ui.style().spacing.button_padding.x
+}
+
+/// The row's three action buttons; returns the one that was clicked.
+fn row_buttons(ui: &mut Ui, colors: &ThemeColors) -> RowAction {
     let mut action = RowAction::None;
-    ui.horizontal(|ui| {
-        ui.label(
-            text(ui, "\u{26A0}")
-                .style(TextStyle::Control, colors)
-                .color(style::DANGER_RED),
-        );
-        let mut summary = row.summary.clone();
-        if row.occurrences > 1 {
-            summary.push_str(&format!(" \u{00D7}{}", row.occurrences));
-        }
-        ui.add(egui::Label::new(text(ui, summary).style(TextStyle::Control, colors)).wrap());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if style::action_button(
-                ui,
-                colors,
-                ActionStyle::Muted,
-                "Dismiss",
-                TextStyle::Control.font_spec(),
-                ROW_BUTTON,
-                true,
-            )
-            .clicked()
-            {
-                action = RowAction::Dismiss;
-            }
-            if style::action_button(
-                ui,
-                colors,
+    // Right-to-left, so the order across the row is Copy · Details · Dismiss.
+    let row = egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true);
+    ui.with_layout(row, |ui| {
+        ui.add_space(4.0);
+        let specs = [
+            (ActionStyle::Muted, "Dismiss", RowAction::Dismiss),
+            (
                 ActionStyle::Muted,
                 "Add details\u{2026}",
-                TextStyle::Control.font_spec(),
-                ROW_BUTTON,
-                true,
-            )
-            .clicked()
-            {
-                action = RowAction::Details;
-            }
+                RowAction::Details,
+            ),
+            (ActionStyle::Primary, COPY_BUG_REPORT_LABEL, RowAction::Copy),
+        ];
+        for (style, label, hit) in specs {
             if style::action_button(
                 ui,
                 colors,
-                ActionStyle::Primary,
-                COPY_BUG_REPORT_LABEL,
+                style,
+                label,
                 TextStyle::Control.font_spec(),
                 ROW_BUTTON,
                 true,
             )
             .clicked()
             {
-                action = RowAction::Copy;
+                action = hit;
             }
-        });
+        }
     });
     action
+}
+
+fn summary_label(ui: &mut Ui, colors: &ThemeColors, row: &Row, width: f32) {
+    let mut summary = row.summary.clone();
+    if row.occurrences > 1 {
+        summary.push_str(&format!(" \u{00D7}{}", row.occurrences));
+    }
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.add(egui::Label::new(text(ui, summary).style(TextStyle::Control, colors)).wrap());
+        },
+    );
+}
+
+fn alert_row(ui: &mut Ui, colors: &ThemeColors, row: &Row) -> RowAction {
+    let labels = ["Dismiss", "Add details\u{2026}", COPY_BUG_REPORT_LABEL];
+    let spacing = ui.spacing().item_spacing.x;
+    let buttons_w: f32 = labels.iter().map(|l| button_width(ui, l)).sum::<f32>() + 2.0 * spacing;
+    let icon_w = button_width(ui, "\u{26A0}");
+    let available = ui.available_width();
+    let summary_w = available - icon_w - buttons_w - 2.0 * spacing;
+    if summary_w >= 120.0 {
+        // One line: icon, wrapping summary, then the buttons.
+        let mut action = RowAction::None;
+        ui.horizontal(|ui| {
+            ui.label(
+                text(ui, "\u{26A0}")
+                    .style(TextStyle::Control, colors)
+                    .color(style::DANGER_RED),
+            );
+            summary_label(ui, colors, row, summary_w);
+            action = row_buttons(ui, colors);
+        });
+        action
+    } else {
+        // Too narrow for one line: the summary, then the buttons below it.
+        ui.horizontal(|ui| {
+            ui.label(
+                text(ui, "\u{26A0}")
+                    .style(TextStyle::Control, colors)
+                    .color(style::DANGER_RED),
+            );
+            summary_label(ui, colors, row, ui.available_width());
+        });
+        row_buttons(ui, colors)
+    }
 }
 
 fn dismiss_row(state: &mut AppState, id: Option<u64>) {
