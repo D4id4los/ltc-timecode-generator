@@ -3466,11 +3466,7 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         fs::write(&src, b"hello").unwrap();
 
         let (ctx, _rx) = test_job_context();
-        let plans = vec![vec![CopyPlanItem {
-            src,
-            dst,
-            size: 5,
-        }]];
+        let plans = vec![vec![CopyPlanItem { src, dst, size: 5 }]];
         let res = run_offload_copy_job_with(
             &ctx,
             plans,
@@ -3566,11 +3562,11 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         let sys = make_mock_sys(&[], &["sdc"], &[], &["sdc1"]);
         let mounts = "/dev/sdc1 /run/media/viktoria/HP\\040Port\\040Rep vfat ro,nosuid,nodev 0 0\n";
         let (cands, _skipped) = mount_candidates(mounts, sys.path(), "viktoria");
-        assert_eq!(cands, vec![PathBuf::from("/run/media/viktoria/HP Port Rep")]);
         assert_eq!(
-            volume_label_for(&cands[0]),
-            "HP Port Rep"
+            cands,
+            vec![PathBuf::from("/run/media/viktoria/HP Port Rep")]
         );
+        assert_eq!(volume_label_for(&cands[0]), "HP Port Rep");
     }
 
     #[cfg(unix)]

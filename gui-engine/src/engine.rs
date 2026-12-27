@@ -2602,7 +2602,8 @@ fn on_offload_copy_finished(els: &mut EngineLoopState, outcome: JobOutcome, payl
             }
         }
     }
-    let failed_count = els.current
+    let failed_count = els
+        .current
         .offload
         .run_summary
         .as_ref()
@@ -8687,10 +8688,7 @@ mod tests {
         );
 
         // Path separators and control characters become '_'
-        assert_eq!(
-            sanitize_folder_component("../x"),
-            Some(".._x".to_string())
-        );
+        assert_eq!(sanitize_folder_component("../x"), Some(".._x".to_string()));
         assert_eq!(
             sanitize_folder_component("a/b\\c\0d"),
             Some("a_b_c_d".to_string())
