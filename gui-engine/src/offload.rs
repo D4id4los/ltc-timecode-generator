@@ -599,18 +599,27 @@ impl ScanProgress {
     }
 
     pub fn set(&self, msg: String) {
-        *self.inner.lock().unwrap() = Some(msg.clone());
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(msg.clone());
         if let Some(ref forward) = self.forward {
             forward(msg);
         }
     }
 
     pub fn clear(&self) {
-        *self.inner.lock().unwrap() = None;
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     pub fn read(&self) -> Option<String> {
-        self.inner.lock().unwrap().clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 

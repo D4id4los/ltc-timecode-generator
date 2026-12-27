@@ -79,6 +79,10 @@ pub enum UnitState {
 #[derive(Clone)]
 pub struct ProgressTracker(Arc<TrackerInner>);
 
+/// Every mutex here is locked with
+/// `unwrap_or_else(std::sync::PoisonError::into_inner)`: a worker panic
+/// caught by `spawn_job` poisons the lock it held, and the engine's next
+/// `poll()` must read through the poison rather than panic itself.
 struct TrackerInner {
     units: Mutex<Vec<UnitInner>>,
     message: Mutex<String>,
@@ -120,7 +124,11 @@ impl ProgressTracker {
     /// never shrinks (worker threads hold `UnitProgress` index handles into
     /// the shared unit vec — truncation would strand them).
     pub fn grow_to(&self, len: usize) {
-        let mut units = self.0.units.lock().unwrap();
+        let mut units = self
+            .0
+            .units
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old_len = units.len();
         if len > old_len {
             let weight = if old_len > 0 {
@@ -148,7 +156,11 @@ impl ProgressTracker {
     }
 
     pub fn set_message(&self, msg: impl Into<String>) {
-        *self.0.message.lock().unwrap() = msg.into();
+        *self
+            .0
+            .message
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = msg.into();
     }
 
     /// Append a line to the tracker's rolling log. The log rides along in
@@ -157,7 +169,11 @@ impl ProgressTracker {
     /// Capped so a chatty job cannot grow the published snapshot.
     pub fn push_log(&self, line: impl AsRef<str>) {
         const MAX_LOG_BYTES: usize = 4 * 1024;
-        let mut log = self.0.log.lock().unwrap();
+        let mut log = self
+            .0
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if log.len() + line.as_ref().len() + 1 > MAX_LOG_BYTES {
             let keep = MAX_LOG_BYTES.saturating_sub(line.as_ref().len() + 1);
             // Drop the oldest lines, snapping forward past a partial one.
@@ -185,7 +201,10 @@ impl ProgressTracker {
 
     pub fn snapshot(&self) -> ProgressSnapshot {
         let inner = &self.0;
-        let units = inner.units.lock().unwrap();
+        let units = inner
+            .units
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let total_weight: f32 = units.iter().map(|u| u.weight).sum();
         let mut fraction = 0.0f32;
         let mut unit_snapshots = Vec::with_capacity(units.len());
@@ -194,9 +213,16 @@ impl ProgressTracker {
             fraction += u.weight * frac;
             unit_snapshots.push(UnitSnapshot {
                 label: u.label.clone(),
-                message: u.message.lock().unwrap().clone(),
+                message: u
+                    .message
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
                 fraction: frac.min(1.0),
-                state: *u.state.lock().unwrap(),
+                state: *u
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
             });
         }
         let overall = if total_weight > 0.0 {
@@ -212,14 +238,22 @@ impl ProgressTracker {
                 JobPhase::Running
             },
             fraction: overall,
-            message: inner.message.lock().unwrap().clone(),
+            message: inner
+                .message
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
             speed: if speed_raw > 0 {
                 Some(speed_raw as f64 / 1000.0)
             } else {
                 None
             },
             units: unit_snapshots,
-            log: inner.log.lock().unwrap().clone(),
+            log: inner
+                .log
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
         }
     }
 }
@@ -232,7 +266,11 @@ pub struct UnitProgress {
 
 impl UnitProgress {
     pub fn set_fraction(&self, f: f32) {
-        let units = self.tracker.units.lock().unwrap();
+        let units = self
+            .tracker
+            .units
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(u) = units.get(self.idx) {
             u.fraction
                 .store((f.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
@@ -252,31 +290,53 @@ impl UnitProgress {
     }
 
     pub fn set_label(&self, label: impl Into<String>) {
-        let mut units = self.tracker.units.lock().unwrap();
+        let mut units = self
+            .tracker
+            .units
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(u) = units.get_mut(self.idx) {
             u.label = label.into();
         }
     }
 
     pub fn set_message(&self, msg: impl Into<String>) {
-        let units = self.tracker.units.lock().unwrap();
+        let units = self
+            .tracker
+            .units
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(u) = units.get(self.idx) {
-            *u.message.lock().unwrap() = msg.into();
+            *u.message
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = msg.into();
         }
     }
 
     pub fn set_state(&self, s: UnitState) {
-        let units = self.tracker.units.lock().unwrap();
+        let units = self
+            .tracker
+            .units
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(u) = units.get(self.idx) {
-            *u.state.lock().unwrap() = s;
+            *u.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = s;
         }
     }
 
     pub fn finish(&self) {
-        let units = self.tracker.units.lock().unwrap();
+        let units = self
+            .tracker
+            .units
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(u) = units.get(self.idx) {
             u.fraction.store(1000, Ordering::Relaxed);
-            *u.state.lock().unwrap() = UnitState::Done;
+            *u.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = UnitState::Done;
         }
     }
 }
@@ -949,8 +1009,9 @@ mod tests {
     /// reaped by `poll()`), then return all accumulated events.
     ///
     /// Deterministic: the worker sends `JobEvent::Finished` just before it
-    /// exits, so once `is_running(kind)` is false the terminal event is
-    /// guaranteed to be in the drain buffer.
+    /// exits, so once `is_running(kind)` is false the terminal event has
+    /// been sent; the extra `poll()` below guarantees it is in the drain
+    /// buffer.
     fn wait_for_finished(
         sup: &mut JobSupervisor,
         kind: JobKind,
@@ -960,6 +1021,10 @@ mod tests {
         loop {
             sup.poll();
             if !sup.is_running(kind) {
+                // The worker sends `Finished` just before exiting, so it can
+                // land between this poll's channel drain and its
+                // is_finished check — drain once more to be sure.
+                sup.poll();
                 return sup.drain();
             }
             assert!(
@@ -968,6 +1033,59 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn tracker_survives_poisoned_units_lock() {
+        let pt = ProgressTracker::new(vec![UnitSpec {
+            weight: 1.0,
+            label: "X".into(),
+        }]);
+        // Poison the units mutex the way a caught worker panic does: unwind
+        // while holding it.
+        let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = pt.0.units.lock().unwrap();
+            panic!("poison the units lock");
+        }));
+        assert!(poison.is_err(), "expected the poisoning panic to be caught");
+        assert!(pt.0.units.lock().is_err(), "units lock should be poisoned");
+
+        let snap = pt.snapshot();
+        assert_eq!(snap.units.len(), 1);
+        pt.unit(0).set_state(UnitState::Done);
+        assert_eq!(pt.snapshot().units[0].state, UnitState::Done);
+    }
+
+    /// Which of the tracker's non-unit mutexes a test poisons.
+    #[derive(Clone, Copy)]
+    enum TrackerLock {
+        Log,
+        Message,
+    }
+
+    /// Poison one tracker mutex, unwinding while holding it — the state a
+    /// caught worker panic leaves behind.
+    fn poison(pt: &ProgressTracker, which: TrackerLock) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = match which {
+                TrackerLock::Log => pt.0.log.lock().unwrap(),
+                TrackerLock::Message => pt.0.message.lock().unwrap(),
+            };
+            panic!("deliberate lock poisoning");
+        }));
+        assert!(result.is_err(), "expected the poisoning panic to be caught");
+    }
+
+    #[test]
+    fn tracker_survives_poisoned_log_and_message_locks() {
+        let pt = ProgressTracker::new(Vec::<UnitSpec>::new());
+        poison(&pt, TrackerLock::Log);
+        poison(&pt, TrackerLock::Message);
+        pt.push_log("still logging");
+        pt.set_message("still messaging");
+        let snap = pt.snapshot();
+        assert_eq!(snap.log, "still logging");
+        assert_eq!(snap.message, "still messaging");
     }
 
     #[test]
