@@ -209,7 +209,7 @@ const USER_PLACEHOLDER: &str = "<USER>";
 
 /// What the report is about. A `BugReport` carries the alert list; a
 /// `Diagnostics` report is the same context without it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReportSubject {
     BugReport,
     Diagnostics,

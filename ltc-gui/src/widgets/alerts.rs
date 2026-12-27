@@ -32,7 +32,7 @@ pub struct ReportDialog {
     pub note: String,
     /// Rendered report; rebuilt only when `preview_key` changes.
     pub preview: String,
-    pub preview_key: Option<(usize, usize, usize)>,
+    pub preview_key: Option<u64>,
 }
 
 impl ReportDialog {
@@ -55,9 +55,31 @@ pub fn bar_visible(
 }
 
 /// Identity of everything the preview depends on; the report is rebuilt
-/// only when this key changes (not every frame).
-pub fn preview_key(note_len: usize, log_len: usize, alert_count: usize) -> (usize, usize, usize) {
-    (note_len, log_len, alert_count)
+/// only when this key changes (not every frame). The note and the alerts
+/// are hashed by *content*, not measured by length or count: a
+/// same-length note edit, and a fault repeating into an existing alert
+/// (occurrences grow, summary/detail are replaced, no alert is added)
+/// must still refresh the preview.
+pub fn preview_key(
+    note: &str,
+    log_len: usize,
+    alerts: &[FaultAlert],
+    subject: ReportSubject,
+    engine_stopped: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    subject.hash(&mut hasher);
+    note.hash(&mut hasher);
+    log_len.hash(&mut hasher);
+    engine_stopped.hash(&mut hasher);
+    for alert in alerts {
+        alert.id.hash(&mut hasher);
+        alert.occurrences.hash(&mut hasher);
+        alert.summary.hash(&mut hasher);
+        alert.detail.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The log's share of the preview key. Entry *content* length rather than
@@ -115,9 +137,11 @@ pub fn close_dialog(dialog: &mut Option<ReportDialog>) {
 /// Rebuild `dialog.preview` only when its inputs changed.
 fn refresh_preview(dialog: &mut ReportDialog, snapshot: &AppStateSnapshot, src: &ReportSource) {
     let key = preview_key(
-        dialog.note.len(),
+        &dialog.note,
         log_key(&src.log_entries),
-        snapshot.alerts.len(),
+        &snapshot.alerts,
+        dialog.subject,
+        src.engine_stopped,
     );
     if dialog.preview_key != Some(key) {
         dialog.preview = report_text(
@@ -587,12 +611,51 @@ mod tests {
     }
 
     #[test]
-    fn preview_key_tracks_note_log_and_alert_count() {
-        assert_eq!(preview_key(0, 0, 0), (0, 0, 0));
-        assert_eq!(preview_key(3, 0, 0), (3, 0, 0));
-        assert_eq!(preview_key(0, 9, 0), (0, 9, 0));
-        assert_eq!(preview_key(0, 0, 2), (0, 0, 2));
-        assert_ne!(preview_key(1, 1, 1), preview_key(1, 1, 2));
+    fn preview_key_tracks_note_log_alerts_and_engine_state() {
+        let none: [FaultAlert; 0] = [];
+        let base = preview_key("", 0, &none, ReportSubject::BugReport, false);
+        // Same inputs hash to the same key.
+        assert_eq!(
+            preview_key("", 0, &none, ReportSubject::BugReport, false),
+            base
+        );
+        // Note content, not only length: same-length edits move the key.
+        assert_ne!(
+            preview_key("aaaa", 0, &none, ReportSubject::BugReport, false),
+            base
+        );
+        assert_ne!(
+            preview_key("aaaa", 0, &none, ReportSubject::BugReport, false),
+            preview_key("bbbb", 0, &none, ReportSubject::BugReport, false)
+        );
+        // Log length, alert content and the engine state move the key.
+        assert_ne!(
+            preview_key("", 9, &none, ReportSubject::BugReport, false),
+            base
+        );
+        let mut repeated = alert(1);
+        assert_ne!(
+            preview_key("", 0, &[repeated.clone()], ReportSubject::BugReport, false),
+            base
+        );
+        repeated.occurrences = 2;
+        assert_ne!(
+            preview_key("", 0, &[repeated.clone()], ReportSubject::BugReport, false),
+            preview_key("", 0, &[alert(1)], ReportSubject::BugReport, false)
+        );
+        repeated.detail = "changed".into();
+        assert_ne!(
+            preview_key("", 0, &[repeated], ReportSubject::BugReport, false),
+            preview_key("", 0, &[alert(1)], ReportSubject::BugReport, false)
+        );
+        assert_ne!(
+            preview_key("", 0, &none, ReportSubject::BugReport, true),
+            base
+        );
+        assert_ne!(
+            preview_key("", 0, &none, ReportSubject::Diagnostics, false),
+            base
+        );
     }
 
     fn source(log: &[&str]) -> ReportSource {
@@ -602,6 +665,63 @@ mod tests {
             engine_stopped: false,
             latest_crash: None,
         }
+    }
+
+    /// The preview must track the note's *content*: the user edits the
+    /// note in the dialog, and a same-length edit (fixing a typo) must
+    /// still reach the copied report.
+    #[test]
+    fn refresh_preview_rebuilds_when_a_same_length_note_edit_changes_the_note() {
+        let snapshot = AppStateSnapshot::initial();
+        let src = source(&["a"]);
+        let mut dialog = dialog(ReportSubject::BugReport, "");
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("(no description provided)"));
+
+        dialog.note = "aaaa".into();
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("aaaa"));
+
+        // Same length, different content: the preview must follow.
+        dialog.note = "bbbb".into();
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("bbbb"));
+        assert!(!dialog.preview.contains("aaaa"));
+    }
+
+    /// The preview must track alert *content*: a repeated fault
+    /// aggregates into the existing alert — `occurrences` grows and the
+    /// summary/detail are replaced — without adding an alert.
+    #[test]
+    fn refresh_preview_rebuilds_when_an_alert_repeats_without_a_new_alert() {
+        let mut snapshot = AppStateSnapshot::initial();
+        snapshot.alerts = vec![alert(1)];
+        let src = source(&["a"]);
+        let mut dialog = dialog(ReportSubject::BugReport, "");
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("detail"));
+
+        snapshot.alerts[0].occurrences = 2;
+        snapshot.alerts[0].detail = "detail, second occurrence".into();
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("detail, second occurrence"));
+    }
+
+    /// The preview must track the engine state: an engine that stops
+    /// while the dialog is open adds the crash text to a bug report.
+    #[test]
+    fn refresh_preview_rebuilds_when_the_engine_stops() {
+        let snapshot = AppStateSnapshot::initial();
+        let mut src = source(&["a"]);
+        let mut dialog = dialog(ReportSubject::BugReport, "");
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(!dialog.preview.contains("crash body marker"));
+
+        // Same log, same alerts — only the engine state changes.
+        src.engine_stopped = true;
+        src.latest_crash = Some("crash body marker".into());
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("crash body marker"));
     }
 
     #[test]
