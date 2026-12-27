@@ -1084,7 +1084,7 @@ pub fn run_session_conversion_with(
                 });
             }
             Err(JobError::Cancelled) => return Err(JobError::Cancelled),
-            Err(JobError::Failed(e)) => {
+            Err(JobError::Failed(e) | JobError::Internal(e)) => {
                 summary.outcomes.push(SessionRunGroupOutcome {
                     prefix: job.group.prefix.clone(),
                     dest: job.group.dest.clone(),

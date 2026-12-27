@@ -97,9 +97,9 @@ pub use session_conversion::{
 
 // Re-export job types
 pub use job::{
-    spawn_job, CancelToken, JobContext, JobError, JobEvent, JobFinal, JobId, JobItem, JobKind,
-    JobOutcome, JobPhase, JobSpec, JobStatus, JobSupervisor, ProbeStatusLabel, ProgressSnapshot,
-    ProgressTracker, SpeedMeter, UnitProgress, UnitSnapshot, UnitSpec, UnitState,
+    spawn_job, CancelToken, JobContext, JobError, JobEvent, JobFailureCause, JobFinal, JobId,
+    JobItem, JobKind, JobOutcome, JobPhase, JobSpec, JobStatus, JobSupervisor, ProbeStatusLabel,
+    ProgressSnapshot, ProgressTracker, SpeedMeter, UnitProgress, UnitSnapshot, UnitSpec, UnitState,
 };
 
 // Re-export fault-reporting types

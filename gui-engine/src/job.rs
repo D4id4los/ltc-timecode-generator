@@ -445,14 +445,19 @@ impl Default for CancelToken {
 #[derive(Debug, Clone)]
 pub enum JobError {
     Cancelled,
+    /// A worker failure with a reason for the user (media, environment, …).
     Failed(String),
+    /// The app violated one of its own invariants. Rendered like `Failed`,
+    /// but classified `JobFailureCause::Invariant` so the engine raises an
+    /// alert instead of only showing the reason.
+    Internal(String),
 }
 
 impl std::fmt::Display for JobError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             JobError::Cancelled => write!(f, "cancelled"),
-            JobError::Failed(msg) => write!(f, "{}", msg),
+            JobError::Failed(msg) | JobError::Internal(msg) => write!(f, "{}", msg),
         }
     }
 }
@@ -492,6 +497,24 @@ pub fn probe_status_label(probe_active: bool, probe_is_none: bool) -> ProbeStatu
 
 // ── Job outcome ─────────────────────────────────────────────────────────
 
+/// Who caused a failed job outcome — a typed fact, never recovered from the
+/// error text. Only `Panic` and `Invariant` are the app's own fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobFailureCause {
+    /// The worker returned `Err(JobError::Failed)`.
+    Worker,
+    /// The worker panicked; converted by `spawn_job`'s catch_unwind.
+    Panic,
+    /// The worker returned `Err(JobError::Internal)`.
+    Invariant,
+}
+
+impl JobFailureCause {
+    pub fn is_internal(self) -> bool {
+        matches!(self, JobFailureCause::Panic | JobFailureCause::Invariant)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum JobOutcome {
     Succeeded {
@@ -500,13 +523,10 @@ pub enum JobOutcome {
     Cancelled {
         log: String,
     },
-    /// `panicked` distinguishes a worker panic (catch_unwind conversion)
-    /// from a worker that returned `Err(JobError::Failed)` — a typed fact
-    /// that must not be recovered from the error text.
     Failed {
         error: String,
         log: String,
-        panicked: bool,
+        cause: JobFailureCause,
     },
 }
 
@@ -787,14 +807,20 @@ where
                         JobOutcome::Cancelled { log: String::new() },
                         JobFinal::NoPayload,
                     ),
-                    Ok(Err(JobError::Failed(msg))) => (
-                        JobOutcome::Failed {
-                            error: msg,
-                            log: String::new(),
-                            panicked: false,
-                        },
-                        JobFinal::NoPayload,
-                    ),
+                    Ok(Err(err @ (JobError::Failed(_) | JobError::Internal(_)))) => {
+                        let cause = match err {
+                            JobError::Internal(_) => JobFailureCause::Invariant,
+                            _ => JobFailureCause::Worker,
+                        };
+                        (
+                            JobOutcome::Failed {
+                                error: err.to_string(),
+                                log: String::new(),
+                                cause,
+                            },
+                            JobFinal::NoPayload,
+                        )
+                    }
                     Err(panic) => {
                         let msg = panic_message(&panic);
                         error!("Job '{}' (id={:?}) panicked: {}", job_name, id, msg);
@@ -802,7 +828,7 @@ where
                             JobOutcome::Failed {
                                 error: format!("internal error (panic in {})", job_name),
                                 log: msg,
-                                panicked: true,
+                                cause: JobFailureCause::Panic,
                             },
                             JobFinal::NoPayload,
                         )
@@ -1116,12 +1142,66 @@ mod tests {
         assert!(finished.is_some(), "expected a Finished event");
         if let Some(JobEvent::Finished { outcome, .. }) = finished {
             match outcome {
-                JobOutcome::Failed { panicked, .. } => {
-                    assert!(panicked, "expected a panic-converted failure");
+                JobOutcome::Failed { cause, .. } => {
+                    assert_eq!(
+                        *cause,
+                        JobFailureCause::Panic,
+                        "expected a panic-converted failure"
+                    );
                 }
                 other => panic!("expected Failed, got {:?}", other),
             }
         }
+    }
+
+    /// Drive one worker through `spawn_job` and return its `Finished`
+    /// outcome (same drain discipline as the panic test above).
+    fn finished_outcome(
+        worker: impl FnOnce(&JobContext) -> Result<JobFinal, JobError> + Send + 'static,
+    ) -> JobOutcome {
+        let mut sup = JobSupervisor::new();
+        spawn_job::<JobFinal, _>(&mut sup, empty_spec(), worker);
+        let events = wait_for_finished(&mut sup, JobKind::FfmpegCapProbe, Duration::from_secs(10));
+        let mut outcomes: Vec<JobOutcome> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                JobEvent::Finished { outcome, .. } => Some(outcome),
+                JobEvent::Item { .. } => None,
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 1, "expected exactly one Finished event");
+        outcomes.remove(0)
+    }
+
+    #[test]
+    fn internal_job_error_yields_invariant_cause() {
+        let outcome = finished_outcome(|_ctx| Err(JobError::Internal("invariant broke".into())));
+        match outcome {
+            JobOutcome::Failed { error, cause, .. } => {
+                assert_eq!(cause, JobFailureCause::Invariant);
+                assert_eq!(error, "invariant broke");
+            }
+            other => panic!("expected Failed, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn failed_job_error_yields_worker_cause() {
+        let outcome = finished_outcome(|_ctx| Err(JobError::Failed("ffmpeg exited 1".into())));
+        match outcome {
+            JobOutcome::Failed { error, cause, .. } => {
+                assert_eq!(cause, JobFailureCause::Worker);
+                assert_eq!(error, "ffmpeg exited 1");
+            }
+            other => panic!("expected Failed, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn cause_is_internal_only_for_panic_and_invariant() {
+        assert!(JobFailureCause::Panic.is_internal());
+        assert!(JobFailureCause::Invariant.is_internal());
+        assert!(!JobFailureCause::Worker.is_internal());
     }
 
     // ── Cancelled outcome ──────────────────────────────────────────────

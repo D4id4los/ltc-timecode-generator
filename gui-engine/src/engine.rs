@@ -4444,7 +4444,7 @@ mod tests {
             JobOutcome::Failed {
                 error: "boom".into(),
                 log: String::new(),
-                panicked: false,
+                cause: job::JobFailureCause::Worker,
             },
             JobFinal::Conversion {
                 encoder_used: None,
@@ -4540,7 +4540,7 @@ mod tests {
             job::JobOutcome::Failed {
                 error: "boom".into(),
                 log: String::new(),
-                panicked: false,
+                cause: job::JobFailureCause::Worker,
             },
             job::JobFinal::Decode {
                 result: Err(LtcDecodeError::Failed("x".into())),

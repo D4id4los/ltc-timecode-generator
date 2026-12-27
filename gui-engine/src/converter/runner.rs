@@ -731,11 +731,16 @@ pub fn spawn_conversion_job(
         // below has already been reset, and reading it back here produced
         // the "Unknown conversion failure" placeholder instead of the real
         // failure context.
-        let err_msg = report.failure_reason().unwrap_or_else(|| {
-            warn!("conversion failed without a recorded failure reason");
-            "Unknown conversion failure".to_string()
-        });
-        Err(JobError::Failed(err_msg))
+        let err = match report.failure_reason() {
+            Some(reason) => JobError::Failed(reason),
+            // A failed report with nothing recorded is the app's own fault:
+            // every failure path must record its reason on the report.
+            None => {
+                warn!("conversion failed without a recorded failure reason");
+                JobError::Internal("conversion failed without a recorded reason".to_string())
+            }
+        };
+        Err(err)
     } else if report.is_cancelled() {
         info!("Conversion job cancelled");
         Err(JobError::Cancelled)
@@ -2421,12 +2426,9 @@ mod tests {
         settings.container = "mp4".to_string();
 
         match spawn_conversion_job(&ctx, settings, None) {
-            Err(crate::job::JobError::Failed(msg)) => {
-                assert_ne!(
-                    msg, "Unknown conversion failure",
-                    "the real failure reason must reach JobError::Failed, got the placeholder"
-                );
-            }
+            // Typed outcome: a real failure reason is a worker failure, not
+            // the internal "no reason recorded" classification.
+            Err(crate::job::JobError::Failed(_)) => {}
             other => panic!("expected JobError::Failed, got {:?}", other),
         }
     }
