@@ -78,16 +78,166 @@ mod win_driver {
 /// Buffer size for file copy (1 MiB).
 const COPY_BUF_SIZE: usize = 1 << 20;
 
+/// Target platform for pure I/O error classification (testable off-platform).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Unix,
+    Windows,
+}
+
+/// Which I/O operation produced a copy error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyOp {
+    SourceOpen,
+    SourceRead,
+    DestCreate,
+    DestWrite,
+    DestSync,
+    DestRename,
+}
+
+/// Typed verification failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyFailure {
+    SizeMismatch { expected: u64, actual: u64 },
+    Checksum,
+    Io(String),
+}
+
 /// Errors from [`copy_file`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CopyError {
     Io(String),
     Cancelled,
+    SourceMissing(String),
+    CardGone(String),
+    CardSwapped(String),
+    SourceUnreadable {
+        detail: String,
+        corruption_hint: bool,
+    },
+    DestinationUnavailable(String),
+    Transient(String),
+    ChangedSinceScan {
+        expected: u64,
+        actual: u64,
+    },
+    VerifyFailed(VerifyFailure),
 }
 
 impl CopyError {
     pub fn is_cancelled(&self) -> bool {
         matches!(self, CopyError::Cancelled)
+    }
+
+    /// True when retrying the whole file may succeed (e.g. transient lock or card busy).
+    pub fn retryable(&self) -> bool {
+        matches!(self, CopyError::Transient(_))
+    }
+
+    /// Actionable user-facing message for display boundaries (Error-Handling R3).
+    pub fn user_message(&self) -> String {
+        match self {
+            CopyError::Io(s) => s.clone(),
+            CopyError::Cancelled => "cancelled".to_string(),
+            CopyError::SourceMissing(detail) => format!("source file missing: {}", detail),
+            CopyError::CardGone(_) => {
+                "card removed or being checked by the system — re-insert, wait, Rescan".to_string()
+            }
+            CopyError::CardSwapped(_) => {
+                "a different card is now mounted at this path — Rescan".to_string()
+            }
+            CopyError::SourceUnreadable {
+                detail,
+                corruption_hint: true,
+            } => format!(
+                "{} — the card's file system is damaged — run chkdsk / fsck before recording to it again",
+                detail
+            ),
+            CopyError::SourceUnreadable {
+                detail,
+                corruption_hint: false,
+            } => detail.clone(),
+            CopyError::DestinationUnavailable(detail) => {
+                format!("destination cannot take the file: {}", detail)
+            }
+            CopyError::Transient(detail) => detail.clone(),
+            CopyError::ChangedSinceScan { expected, actual } => format!(
+                "file changed since scan (expected {} bytes, found {} bytes) — Rescan",
+                expected, actual
+            ),
+            CopyError::VerifyFailed(VerifyFailure::SizeMismatch { expected, actual }) => format!(
+                "verification failed: size mismatch (expected {} bytes, got {})",
+                expected, actual
+            ),
+            CopyError::VerifyFailed(VerifyFailure::Checksum) => {
+                "verification failed: checksum mismatch".to_string()
+            }
+            CopyError::VerifyFailed(VerifyFailure::Io(s)) => {
+                format!("verification failed: {}", s)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for CopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.user_message())
+    }
+}
+
+/// Pure I/O error classifier for copy operations. `Platform` is a parameter so
+/// Windows error codes are unit-tested on Linux and vice versa.
+pub(crate) fn classify_copy_io(
+    op: CopyOp,
+    raw_os_error: Option<i32>,
+    kind: std::io::ErrorKind,
+    platform: Platform,
+    source_available: bool,
+    detail: String,
+) -> CopyError {
+    match op {
+        CopyOp::SourceOpen | CopyOp::SourceRead => {
+            if kind == std::io::ErrorKind::NotFound {
+                return if !source_available {
+                    CopyError::CardGone(detail)
+                } else {
+                    CopyError::SourceMissing(detail)
+                };
+            }
+            let is_corruption_code = match (platform, raw_os_error) {
+                (Platform::Unix, Some(5 | 116 | 117 | 123)) => true,
+                (Platform::Windows, Some(23 | 1117 | 1392 | 1393)) => true,
+                _ => false,
+            };
+            if is_corruption_code {
+                return CopyError::SourceUnreadable {
+                    detail,
+                    corruption_hint: true,
+                };
+            }
+            if platform == Platform::Windows
+                && matches!(raw_os_error, Some(21 | 32))
+                || (platform == Platform::Windows
+                    && op == CopyOp::SourceOpen
+                    && raw_os_error == Some(5))
+            {
+                return CopyError::Transient(detail);
+            }
+            CopyError::SourceUnreadable {
+                detail,
+                corruption_hint: false,
+            }
+        }
+        CopyOp::DestCreate | CopyOp::DestWrite | CopyOp::DestSync | CopyOp::DestRename => {
+            if platform == Platform::Windows
+                && matches!(op, CopyOp::DestCreate | CopyOp::DestRename)
+                && matches!(raw_os_error, Some(5 | 21 | 32))
+            {
+                return CopyError::Transient(detail);
+            }
+            CopyError::DestinationUnavailable(detail)
+        }
     }
 }
 
@@ -1248,8 +1398,21 @@ fn copy_file(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u64),
 ) -> Result<(), CopyError> {
-    let src_file =
-        fs::File::open(src).map_err(|e| CopyError::Io(format!("Cannot open {:?}: {}", src, e)))?;
+    let host_platform = if cfg!(target_os = "windows") {
+        Platform::Windows
+    } else {
+        Platform::Unix
+    };
+    let src_file = fs::File::open(src).map_err(|e| {
+        classify_copy_io(
+            CopyOp::SourceOpen,
+            e.raw_os_error(),
+            e.kind(),
+            host_platform,
+            true,
+            format!("Cannot open {:?}: {}", src, e),
+        )
+    })?;
     // Stat before the read loop: reading the source can bump its access
     // time, and the pre-read value is the one worth preserving.
     let src_meta = src_file.metadata().ok();
@@ -1268,9 +1431,16 @@ fn copy_file(
                 return Err(CopyError::Cancelled);
             }
 
-            let n = src_file
-                .read(&mut buf)
-                .map_err(|e| CopyError::Io(format!("Read error on {:?}: {}", src, e)))?;
+            let n = src_file.read(&mut buf).map_err(|e| {
+                classify_copy_io(
+                    CopyOp::SourceRead,
+                    e.raw_os_error(),
+                    e.kind(),
+                    host_platform,
+                    true,
+                    format!("Read error on {:?}: {}", src, e),
+                )
+            })?;
             if n == 0 {
                 break;
             }
@@ -1678,7 +1848,7 @@ pub fn run_offload_copy_job_with(
                     dev_ok = false;
                     break;
                 }
-                Err(CopyError::Io(e)) => {
+                Err(err) => {
                     warn!(
                         "Offload device '{}' [{}/{}] copy error ('{}' -> '{}'): {}",
                         name,
@@ -1686,10 +1856,10 @@ pub fn run_offload_copy_job_with(
                         dev_total,
                         item.src.display(),
                         item.dst.display(),
-                        e
+                        err
                     );
                     dev_unit.set_state(UnitState::Failed);
-                    dev_unit.set_message(format!("Copy error: {}", e));
+                    dev_unit.set_message(format!("Copy error: {}", err.user_message()));
                     dev_ok = false;
                     break;
                 }
@@ -3587,5 +3757,185 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         assert!(n2.ends_with(".wav"), "extension must be preserved: {n2}");
         assert_ne!(n1, "unknown");
         assert_ne!(n2, "unknown");
+    }
+
+    #[test]
+    fn classify_copy_io_table() {
+        use std::io::ErrorKind;
+
+        let rows: &[(CopyOp, Option<i32>, ErrorKind, Platform, bool, &str)] = &[
+            // Source NotFound with mount present vs gone
+            (
+                CopyOp::SourceOpen,
+                Some(2),
+                ErrorKind::NotFound,
+                Platform::Unix,
+                true,
+                "SourceMissing",
+            ),
+            (
+                CopyOp::SourceOpen,
+                Some(2),
+                ErrorKind::NotFound,
+                Platform::Unix,
+                false,
+                "CardGone",
+            ),
+            // Unix corruption / I/O codes
+            (
+                CopyOp::SourceRead,
+                Some(5),
+                ErrorKind::Other,
+                Platform::Unix,
+                true,
+                "SourceUnreadableCorrupt",
+            ),
+            (
+                CopyOp::SourceRead,
+                Some(117),
+                ErrorKind::Other,
+                Platform::Unix,
+                true,
+                "SourceUnreadableCorrupt",
+            ),
+            (
+                CopyOp::SourceRead,
+                Some(123),
+                ErrorKind::Other,
+                Platform::Unix,
+                true,
+                "SourceUnreadableCorrupt",
+            ),
+            (
+                CopyOp::SourceRead,
+                Some(116),
+                ErrorKind::Other,
+                Platform::Unix,
+                true,
+                "SourceUnreadableCorrupt",
+            ),
+            // Windows corruption / I/O codes
+            (
+                CopyOp::SourceRead,
+                Some(1392),
+                ErrorKind::Other,
+                Platform::Windows,
+                true,
+                "SourceUnreadableCorrupt",
+            ),
+            (
+                CopyOp::SourceRead,
+                Some(1393),
+                ErrorKind::Other,
+                Platform::Windows,
+                true,
+                "SourceUnreadableCorrupt",
+            ),
+            (
+                CopyOp::SourceRead,
+                Some(23),
+                ErrorKind::Other,
+                Platform::Windows,
+                true,
+                "SourceUnreadableCorrupt",
+            ),
+            (
+                CopyOp::SourceRead,
+                Some(1117),
+                ErrorKind::Other,
+                Platform::Windows,
+                true,
+                "SourceUnreadableCorrupt",
+            ),
+            // Windows transient codes (21, 32, and 5 on SourceOpen)
+            (
+                CopyOp::SourceOpen,
+                Some(21),
+                ErrorKind::Other,
+                Platform::Windows,
+                true,
+                "Transient",
+            ),
+            (
+                CopyOp::SourceRead,
+                Some(32),
+                ErrorKind::Other,
+                Platform::Windows,
+                true,
+                "Transient",
+            ),
+            (
+                CopyOp::SourceOpen,
+                Some(5),
+                ErrorKind::PermissionDenied,
+                Platform::Windows,
+                true,
+                "Transient",
+            ),
+            // Destination transient on Windows (5/21/32 on create/rename)
+            (
+                CopyOp::DestCreate,
+                Some(32),
+                ErrorKind::Other,
+                Platform::Windows,
+                true,
+                "Transient",
+            ),
+            (
+                CopyOp::DestRename,
+                Some(5),
+                ErrorKind::PermissionDenied,
+                Platform::Windows,
+                true,
+                "Transient",
+            ),
+            // Destination unavailable
+            (
+                CopyOp::DestWrite,
+                Some(28),
+                ErrorKind::StorageFull,
+                Platform::Unix,
+                true,
+                "DestinationUnavailable",
+            ),
+            (
+                CopyOp::DestCreate,
+                Some(13),
+                ErrorKind::PermissionDenied,
+                Platform::Unix,
+                true,
+                "DestinationUnavailable",
+            ),
+            (
+                CopyOp::DestCreate,
+                Some(123),
+                ErrorKind::InvalidInput,
+                Platform::Windows,
+                true,
+                "DestinationUnavailable",
+            ),
+        ];
+
+        for &(op, raw, kind, platform, source_avail, expected) in rows {
+            let err = classify_copy_io(op, raw, kind, platform, source_avail, "io".to_string());
+            let matched = match expected {
+                "SourceMissing" => matches!(err, CopyError::SourceMissing(_)),
+                "CardGone" => matches!(err, CopyError::CardGone(_)),
+                "SourceUnreadableCorrupt" => matches!(
+                    err,
+                    CopyError::SourceUnreadable {
+                        corruption_hint: true,
+                        ..
+                    }
+                ),
+                "Transient" => matches!(err, CopyError::Transient(_)) && err.retryable(),
+                "DestinationUnavailable" => matches!(err, CopyError::DestinationUnavailable(_)),
+                other => panic!("unexpected tag {other}"),
+            };
+            assert!(
+                matched,
+                "row ({op:?}, {raw:?}, {kind:?}, {platform:?}, {source_avail}) expected {expected}, got {err:?}"
+            );
+        }
     }
 }
