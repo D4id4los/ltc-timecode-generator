@@ -1261,7 +1261,7 @@ mod tests {
     fn kernel_version_reads_the_osrelease_file_on_linux() {
         let kernel = kernel_version();
         if cfg!(target_os = "linux") {
-            let kernel = kernel.expect("linux has /proc/sys/kernel/release");
+            let kernel = kernel.expect("linux has /proc/sys/kernel/osrelease");
             assert!(!kernel.is_empty());
             assert_eq!(kernel.as_str(), kernel.as_str().trim());
         } else {
