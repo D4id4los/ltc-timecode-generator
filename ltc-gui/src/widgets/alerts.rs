@@ -54,6 +54,19 @@ pub fn bar_visible(
     !engine_alerts.is_empty() || (engine_stopped && !engine_stopped_dismissed)
 }
 
+/// Identity of everything the preview depends on; the report is rebuilt
+/// only when this key changes (not every frame).
+pub fn preview_key(note_len: usize, log_len: usize, alert_count: usize) -> (usize, usize, usize) {
+    (note_len, log_len, alert_count)
+}
+
+/// The log's share of the preview key. Entry *content* length rather than
+/// entry count: the buffer is capped at 1000 entries, so once it is full
+/// the count no longer moves while the text keeps changing.
+fn log_key(entries: &[String]) -> usize {
+    entries.iter().map(String::len).sum()
+}
+
 /// The one place that assembles `ReportInput` for ltc-gui.
 pub fn report_text(
     snapshot: &AppStateSnapshot,
@@ -84,6 +97,127 @@ pub struct ReportSource {
     pub redactions: Vec<(String, String)>,
     pub engine_stopped: bool,
     pub latest_crash: Option<String>,
+}
+
+/// Dialog transitions (pure, so they are testable without egui).
+pub fn open_diagnostics(dialog: &mut Option<ReportDialog>) {
+    *dialog = Some(ReportDialog::new(ReportSubject::Diagnostics));
+}
+
+pub fn open_bug_report_details(dialog: &mut Option<ReportDialog>) {
+    *dialog = Some(ReportDialog::new(ReportSubject::BugReport));
+}
+
+pub fn close_dialog(dialog: &mut Option<ReportDialog>) {
+    *dialog = None;
+}
+
+/// Rebuild `dialog.preview` only when its inputs changed.
+fn refresh_preview(dialog: &mut ReportDialog, snapshot: &AppStateSnapshot, src: &ReportSource) {
+    let key = preview_key(
+        dialog.note.len(),
+        log_key(&src.log_entries),
+        snapshot.alerts.len(),
+    );
+    if dialog.preview_key != Some(key) {
+        dialog.preview = report_text(
+            snapshot,
+            &src.log_entries,
+            &src.redactions,
+            src.engine_stopped,
+            src.latest_crash.as_deref(),
+            dialog,
+        );
+        dialog.preview_key = Some(key);
+    }
+}
+
+const DIALOG_HINT: &str =
+    "The text below is exactly what will be copied. File and session names are visible in it; home folders are redacted.";
+const NOTE_PROMPT: &str = "What were you doing when this happened?";
+
+fn dialog_title(subject: ReportSubject) -> &'static str {
+    match subject {
+        ReportSubject::BugReport => "Bug report",
+        ReportSubject::Diagnostics => "Copy diagnostics\u{2026}",
+    }
+}
+
+/// The report dialog. No `.open(..)`, so there is no close button — it
+/// closes through [Copy to clipboard] and [Close] only. The report
+/// ingredients are cloned out of the `log_buffer` lock before the first
+/// egui call; the mutex is never held across egui.
+pub fn render_report_dialog(ui: &mut Ui, state: &mut AppState) {
+    if state.report_dialog.is_none() {
+        return;
+    }
+    let src = report_source(state, &state.log_buffer);
+    let snapshot = Arc::clone(&state.latest);
+    let colors = state.theme.colors();
+    let mut copy = false;
+    let mut close = false;
+    let Some(dialog) = state.report_dialog.as_mut() else {
+        return;
+    };
+    refresh_preview(dialog, &snapshot, &src);
+    let subject = dialog.subject;
+    egui::Window::new(dialog_title(subject))
+        .id(egui::Id::new(crate::ids::report_window()))
+        .default_size([560.0, 440.0])
+        .resizable(true)
+        .collapsible(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            ui.label(text(ui, DIALOG_HINT).style(TextStyle::Description, &colors));
+            egui::ScrollArea::vertical()
+                .id_salt(crate::ids::report_preview_scroll())
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&dialog.preview).monospace())
+                            .selectable(true),
+                    );
+                });
+            ui.label(text(ui, NOTE_PROMPT).style(TextStyle::Label, &colors));
+            ui.add(egui::TextEdit::multiline(&mut dialog.note).desired_rows(3));
+            ui.horizontal(|ui| {
+                if style::action_button(
+                    ui,
+                    &colors,
+                    ActionStyle::Primary,
+                    "Copy to clipboard",
+                    TextStyle::Control.font_spec(),
+                    ROW_BUTTON,
+                    true,
+                )
+                .clicked()
+                {
+                    copy = true;
+                }
+                if style::action_button(
+                    ui,
+                    &colors,
+                    ActionStyle::Muted,
+                    "Close",
+                    TextStyle::Control.font_spec(),
+                    ROW_BUTTON,
+                    true,
+                )
+                .clicked()
+                {
+                    close = true;
+                }
+            });
+        });
+    if copy {
+        // The preview was just refreshed, so it is exactly what is copied.
+        if let Some(report) = state.report_dialog.take().map(|d| d.preview) {
+            ui.ctx().copy_text(report);
+        }
+        state.add_notification(NotificationType::Success, TOAST_COPIED.into());
+    }
+    if close {
+        close_dialog(&mut state.report_dialog);
+    }
 }
 
 /// Row-button height (the offload tab's); the width follows the label.
@@ -152,7 +286,7 @@ pub fn render_alert_bar(ui: &mut Ui, state: &mut AppState) {
                         copy_report(ui, state, ReportSubject::BugReport, String::new())
                     }
                     RowAction::Details => {
-                        state.report_dialog = Some(ReportDialog::new(ReportSubject::BugReport));
+                        open_bug_report_details(&mut state.report_dialog);
                     }
                     RowAction::Dismiss => dismiss_row(state, row.id),
                 }
@@ -400,5 +534,106 @@ mod tests {
         assert!(!text.contains("/home/dev"));
         assert!(text.contains("<HOME>/a.wav"));
         assert!(text.contains("<HOME>/x.rs:1:1"));
+    }
+
+    #[test]
+    fn preview_key_tracks_note_log_and_alert_count() {
+        assert_eq!(preview_key(0, 0, 0), (0, 0, 0));
+        assert_eq!(preview_key(3, 0, 0), (3, 0, 0));
+        assert_eq!(preview_key(0, 9, 0), (0, 9, 0));
+        assert_eq!(preview_key(0, 0, 2), (0, 0, 2));
+        assert_ne!(preview_key(1, 1, 1), preview_key(1, 1, 2));
+    }
+
+    fn source(log: &[&str]) -> ReportSource {
+        ReportSource {
+            log_entries: log.iter().map(|s| s.to_string()).collect(),
+            redactions: Vec::new(),
+            engine_stopped: false,
+            latest_crash: None,
+        }
+    }
+
+    #[test]
+    fn refresh_preview_rebuilds_only_when_the_key_changes() {
+        let snapshot = AppStateSnapshot::initial();
+        let src = source(&["a"]);
+        let mut dialog = dialog(ReportSubject::BugReport, "");
+        refresh_preview(&mut dialog, &snapshot, &src);
+        // The rebuild takes a fresh `Generated:` time; compare the rest.
+        let without_stamp = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter(|l| !l.starts_with("Generated:"))
+                .map(str::to_string)
+                .collect()
+        };
+        let first = without_stamp(&dialog.preview);
+        assert!(dialog.preview_key.is_some());
+        assert!(dialog.preview.contains("== Log =="));
+
+        // Same inputs: the preview is kept, not rebuilt.
+        dialog.preview.push('x');
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.ends_with('x'));
+
+        // A new note or a new log entry rebuilds it.
+        dialog.note = "typed".into();
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert_eq!(
+            without_stamp(&dialog.preview),
+            first
+                .iter()
+                .map(|l| if l == "(no description provided)" {
+                    "typed".to_string()
+                } else {
+                    l.clone()
+                })
+                .collect::<Vec<_>>()
+        );
+        let src = source(&["a", "b"]);
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("b\n"));
+    }
+
+    #[test]
+    fn preview_key_changes_while_the_log_buffer_is_saturated() {
+        // The log buffer holds 1000 entries; once full the entry count
+        // no longer moves, so the key must follow the content instead.
+        let full = vec!["entry".to_string(); 1000];
+        let rotated: Vec<String> = full[1..]
+            .iter()
+            .cloned()
+            .chain(std::iter::once("a longer entry".to_string()))
+            .collect();
+        assert_eq!(log_key(&full), log_key(&full.clone()));
+        assert_ne!(log_key(&full), log_key(&rotated));
+    }
+
+    #[test]
+    fn dialog_closes_after_copy() {
+        let mut dialog = Some(dialog(ReportSubject::BugReport, "note"));
+        close_dialog(&mut dialog);
+        assert!(dialog.is_none());
+    }
+
+    #[test]
+    fn diagnostics_dialog_opens_without_alerts() {
+        let snapshot = AppStateSnapshot::initial();
+        assert!(snapshot.alerts.is_empty());
+        let mut open = None;
+        open_diagnostics(&mut open);
+        let current = open.as_ref().expect("dialog opens");
+        assert_eq!(current.subject, ReportSubject::Diagnostics);
+        assert!(current.note.is_empty());
+        let text = report_text(&snapshot, &[], &[], false, None, current);
+        assert!(!text.contains("== Problem =="));
+        assert!(text.contains("== Jobs =="));
+        assert!(text.contains("== Log =="));
+        // Opening bug-report details replaces it and starts from an empty note.
+        let mut open = Some(dialog(ReportSubject::Diagnostics, "old"));
+        open_bug_report_details(&mut open);
+        let current = open.as_ref().unwrap();
+        assert_eq!(current.subject, ReportSubject::BugReport);
+        assert!(current.note.is_empty());
     }
 }

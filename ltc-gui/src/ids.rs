@@ -46,6 +46,16 @@ pub fn alert_bar() -> &'static str {
     "alert_bar"
 }
 
+/// Salt for the bug-report preview window.
+pub fn report_window() -> &'static str {
+    "report_window"
+}
+
+/// Salt for the report-preview ScrollArea.
+pub fn report_preview_scroll() -> &'static str {
+    "report_preview_scroll"
+}
+
 /// Salt for the Debug‑Log window's ScrollArea.
 pub fn debug_log_scroll() -> &'static str {
     "debug_log_scroll"

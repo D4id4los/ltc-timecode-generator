@@ -21,6 +21,8 @@ fn main() {
             let log_buffer =
                 gui_engine::log_buffer::init_logger(gui_engine::log_buffer::DEFAULT_LOG_FILTER)
                     .expect("Failed to initialize logger");
+            // After the logger, so the hook can `error!` into the log buffer.
+            gui_engine::crash_report::install_panic_hook();
 
             let app = app::AppState::new(cmd_tx, event_rx, state, log_buffer);
 

@@ -630,6 +630,7 @@ impl eframe::App for AppState {
 
         self.render_app_menu(ui);
         self.render_debug_log_window(ui);
+        widgets::alerts::render_report_dialog(ui, self);
 
         let flash_alpha = self
             .clap_anim
@@ -1228,6 +1229,13 @@ impl AppState {
                             self.show_debug_log = !self.show_debug_log;
                             self.show_app_menu = false;
                         }
+                        if ui
+                            .selectable_label(false, "Copy diagnostics\u{2026}")
+                            .clicked()
+                        {
+                            widgets::alerts::open_diagnostics(&mut self.report_dialog);
+                            self.show_app_menu = false;
+                        }
                     });
                 });
                 if ui.input(|i| i.pointer.any_click()) && !ui.rect_contains_pointer(ui.min_rect()) {
@@ -1253,14 +1261,22 @@ impl AppState {
                     .id_salt(crate::ids::debug_log_scroll())
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
-                        if let Ok(buf) = self.log_buffer.lock() {
-                            for entry in buf.entries.iter() {
-                                ui.label(text(ui, entry).style(TextStyle::MonoLabel, &colors));
-                            }
+                        // Cloned out of the lock first: the mutex is never
+                        // held across an egui call.
+                        let entries: Vec<String> = self
+                            .log_buffer
+                            .lock()
+                            .map(|buf| buf.entries.iter().cloned().collect())
+                            .unwrap_or_default();
+                        for entry in &entries {
+                            ui.label(text(ui, entry).style(TextStyle::MonoLabel, &colors));
                         }
                     });
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Copy diagnostics\u{2026}").clicked() {
+                            widgets::alerts::open_diagnostics(&mut self.report_dialog);
+                        }
                         if ui.button("📋 Copy Log").clicked() {
                             let mut text = String::new();
                             if let Ok(buf) = self.log_buffer.lock() {
