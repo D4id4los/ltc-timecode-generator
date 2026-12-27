@@ -1855,11 +1855,68 @@ pub fn run_offload_copy_job_with_options(
         let cancel_flag = ctx.cancel.inner().clone();
         let verify_mode = &options.verify;
         let max_attempts = options.retry.max_attempts.max(1);
+        let mut missing_count: usize = 0;
 
         for (item_idx, item) in plans.iter().enumerate() {
             if ctx.cancel.is_cancelled() {
                 dev_ok = false;
                 break;
+            }
+
+            // Pre-copy source check: verify the file still exists and matches
+            // the size observed at scan time.
+            match fs::metadata(&item.src) {
+                Ok(meta) => {
+                    let actual = meta.len();
+                    if actual != item.size {
+                        let err = CopyError::ChangedSinceScan {
+                            expected: item.size,
+                            actual,
+                        };
+                        warn!(
+                            "Offload device '{}' [{}/{}] source changed since scan ('{}'): {}",
+                            name,
+                            item_idx + 1,
+                            dev_total,
+                            item.src.display(),
+                            err
+                        );
+                        failures.push(OffloadFileFailure {
+                            device: name.clone(),
+                            src: item.src.clone(),
+                            dst: item.dst.clone(),
+                            error: err.clone(),
+                        });
+                        dev_unit.set_state(UnitState::Failed);
+                        dev_unit.set_message(err.user_message());
+                        dev_ok = false;
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing_count += 1;
+                    let err = CopyError::SourceMissing(format!("{}", item.src.display()));
+                    warn!(
+                        "Offload device '{}' [{}/{}] source missing ('{}')",
+                        name,
+                        item_idx + 1,
+                        dev_total,
+                        item.src.display(),
+                    );
+                    failures.push(OffloadFileFailure {
+                        device: name.clone(),
+                        src: item.src.clone(),
+                        dst: item.dst.clone(),
+                        error: err,
+                    });
+                    dev_unit.set_state(UnitState::Failed);
+                    dev_unit.set_message(format!("Source missing: {}", item.src.display()));
+                    dev_ok = false;
+                    continue;
+                }
+                Err(_) => {
+                    // Non-NotFound metadata error: let copy_file classify it.
+                }
             }
 
             dev_unit.set_message(format!(
@@ -1872,7 +1929,7 @@ pub fn run_offload_copy_job_with_options(
             let done_before_item = cumulative_bytes + dev_done_bytes;
             let dev_done_before_item = dev_done_bytes;
             let mut max_bytes_reported: u64 = 0;
-            let mut final_result: Result<(), CopyError> = Ok(());
+            let mut final_result: Result<u64, CopyError> = Ok(0);
 
             for attempt in 1..=max_attempts {
                 let mut bytes_copied: u64 = 0;
@@ -1903,7 +1960,7 @@ pub fn run_offload_copy_job_with_options(
                             cap_in_flight(dev_done_bytes, dev_bytes_total),
                             dev_bytes_total,
                         );
-                        final_result = Ok(());
+                        final_result = Ok(bytes_copied);
                         break;
                     }
                     Err(CopyError::Cancelled) => {
@@ -1929,7 +1986,32 @@ pub fn run_offload_copy_job_with_options(
             }
 
             match final_result {
-                Ok(()) => {
+                Ok(bytes_copied) => {
+                    if bytes_copied > 0 && bytes_copied != item.size {
+                        let _ = fs::remove_file(&item.dst);
+                        let err = CopyError::ChangedSinceScan {
+                            expected: item.size,
+                            actual: bytes_copied,
+                        };
+                        warn!(
+                            "Offload device '{}' [{}/{}] byte count changed during copy ('{}'): {}",
+                            name,
+                            item_idx + 1,
+                            dev_total,
+                            item.src.display(),
+                            err
+                        );
+                        failures.push(OffloadFileFailure {
+                            device: name.clone(),
+                            src: item.src.clone(),
+                            dst: item.dst.clone(),
+                            error: err.clone(),
+                        });
+                        dev_unit.set_state(UnitState::Failed);
+                        dev_unit.set_message(err.user_message());
+                        dev_ok = false;
+                        continue;
+                    }
                     if let Err(reason) = verify_copy(&item.src, &item.dst, verify_mode) {
                         warn!(
                             "Offload device '{}' [{}/{}] verify failed for '{}': {}",
@@ -1998,6 +2080,18 @@ pub fn run_offload_copy_job_with_options(
                     continue;
                 }
             }
+        }
+
+        if missing_count == dev_total && dev_total > 0 {
+            failures.push(OffloadFileFailure {
+                device: name.clone(),
+                src: plans[0].src.clone(),
+                dst: plans[0].dst.clone(),
+                error: CopyError::CardGone(format!("all {} files missing", dev_total)),
+            });
+            dev_unit.set_state(UnitState::Failed);
+            dev_unit.set_message(CopyError::CardGone(String::new()).user_message());
+            dev_ok = false;
         }
 
         if dev_ok {
@@ -4176,7 +4270,8 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
     #[test]
     fn copy_does_not_retry_missing_source() {
         let dir = TempDir::new().unwrap();
-        let src = dir.path().join("missing.wav");
+        let src = dir.path().join("a.wav");
+        fs::write(&src, b"hello").unwrap();
         let dst = dir.path().join("out/missing.wav");
         let mut calls = 0u8;
         let mut copy_fn = |_: &Path, _: &Path, _: &AtomicBool, _: &mut dyn FnMut(u64)| {
@@ -4205,6 +4300,7 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
     fn copy_gives_up_after_max_attempts() {
         let dir = TempDir::new().unwrap();
         let src = dir.path().join("a.wav");
+        fs::write(&src, b"hello").unwrap();
         let dst = dir.path().join("out/a.wav");
         let mut calls = 0u8;
         let mut copy_fn = |_: &Path, _: &Path, _: &AtomicBool, _: &mut dyn FnMut(u64)| {
@@ -4298,5 +4394,77 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         assert_eq!(a_calls, 1, "a2.wav must not be attempted after CardGone");
         assert_eq!(ctx.progress.snapshot().units[0].state, UnitState::Failed);
         assert_eq!(ctx.progress.snapshot().units[1].state, UnitState::Done);
+    }
+
+    #[test]
+    fn changed_source_size_is_skipped_and_flagged() {
+        // S5 shape: file grew since scan; runner must skip it, remove any copy,
+        // and record ChangedSinceScan.
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("clip.wav");
+        fs::write(&src, b"1234567890").unwrap(); // actual 10 bytes
+        let out = dir.path().join("out");
+        let dst = out.join("clip.wav");
+
+        let (ctx, _rx) = test_job_context();
+        let res = run_offload_copy_job_with(
+            &ctx,
+            vec![vec![CopyPlanItem {
+                src,
+                dst: dst.clone(),
+                size: 5, // planned 5 bytes
+            }]],
+            vec!["CAM".to_string()],
+            out,
+            &mut copy_file,
+        );
+        assert!(matches!(
+            res,
+            Ok(JobFinal::OffloadCopy { failures, .. })
+                if failures.len() == 1
+                    && matches!(
+                        failures[0].error,
+                        CopyError::ChangedSinceScan {
+                            expected: 5,
+                            actual: 10
+                        }
+                    )
+        ));
+        assert!(!dst.exists(), "changed file must not remain at destination");
+        assert_eq!(ctx.progress.snapshot().units[0].state, UnitState::Failed);
+    }
+
+    #[test]
+    fn all_sources_missing_fails_device_with_card_gone() {
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("out");
+        let plans = vec![vec![
+            CopyPlanItem {
+                src: dir.path().join("gone1.wav"),
+                dst: out.join("gone1.wav"),
+                size: 5,
+            },
+            CopyPlanItem {
+                src: dir.path().join("gone2.wav"),
+                dst: out.join("gone2.wav"),
+                size: 5,
+            },
+        ]];
+
+        let (ctx, _rx) = test_job_context();
+        let res = run_offload_copy_job_with(
+            &ctx,
+            plans,
+            vec!["CAM".to_string()],
+            out,
+            &mut copy_file,
+        );
+        assert!(matches!(
+            res,
+            Ok(JobFinal::OffloadCopy { failures, .. })
+                if failures.iter().any(|f| matches!(f.error, CopyError::CardGone(_)))
+        ));
+        let units = ctx.progress.snapshot().units;
+        assert_eq!(units[0].state, UnitState::Failed);
     }
 }
