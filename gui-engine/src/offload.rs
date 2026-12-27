@@ -983,9 +983,8 @@ pub fn plan_copies_for_files_with_sizes(
     for (src, size) in &sorted {
         let name = src
             .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown")
-            .to_string();
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".to_string());
 
         let dst_name = resolve_collision(&name, &mut used_names);
         let dst = dest_dir.join(&dst_name);
@@ -3497,5 +3496,25 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
             volume_label_for(&cands[0]),
             "HP Port Rep"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_copies_preserves_non_utf8_names_and_extensions() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let f1 = PathBuf::from(OsStr::from_bytes(b"/mnt/card/take_\x80.wav"));
+        let f2 = PathBuf::from(OsStr::from_bytes(b"/mnt/card/take_\x81.wav"));
+        let files = vec![(f1, 10), (f2, 20)];
+        let plans = plan_copies_for_files_with_sizes(&files, "CAM", Path::new("/out"));
+        assert_eq!(plans.len(), 2);
+        let n1 = plans[0].dst.file_name().unwrap().to_string_lossy();
+        let n2 = plans[1].dst.file_name().unwrap().to_string_lossy();
+        assert_ne!(n1, n2, "distinct non-UTF-8 names must stay distinct");
+        assert!(n1.ends_with(".wav"), "extension must be preserved: {n1}");
+        assert!(n2.ends_with(".wav"), "extension must be preserved: {n2}");
+        assert_ne!(n1, "unknown");
+        assert_ne!(n2, "unknown");
     }
 }
