@@ -638,9 +638,49 @@ fn detect_cards_from_mounts(
     cards
 }
 
+/// Decode Linux `/proc/mounts` octal escape sequences (`\040`, `\011`, `\012`, `\134`).
+/// Any other sequence stays literal.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn decode_mount_field(field: &str) -> Vec<u8> {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            match &bytes[i + 1..i + 4] {
+                b"040" => {
+                    out.push(b' ');
+                    i += 4;
+                    continue;
+                }
+                b"011" => {
+                    out.push(b'\t');
+                    i += 4;
+                    continue;
+                }
+                b"012" => {
+                    out.push(b'\n');
+                    i += 4;
+                    continue;
+                }
+                b"134" => {
+                    out.push(b'\\');
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Pure filter chain over `/proc/mounts` content: keep real-device mounts
 /// under recognised media roots that look like removable cards. Returns the
 /// candidate mount points and the number of skipped lines.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn mount_candidates(mounts_content: &str, sys_root: &Path, user: &str) -> (Vec<PathBuf>, u32) {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut skipped = 0u32;
@@ -650,15 +690,28 @@ fn mount_candidates(mounts_content: &str, sys_root: &Path, user: &str) -> (Vec<P
         if parts.len() < 2 {
             continue;
         }
-        let device = parts[0];
-        let mount_point = parts[1];
+        let device_bytes = decode_mount_field(parts[0]);
+        let mount_bytes = decode_mount_field(parts[1]);
+        let device = String::from_utf8_lossy(&device_bytes);
+        let mp: PathBuf = {
+            #[cfg(unix)]
+            {
+                use std::ffi::OsStr;
+                use std::os::unix::ffi::OsStrExt;
+                PathBuf::from(OsStr::from_bytes(&mount_bytes))
+            }
+            #[cfg(not(unix))]
+            {
+                PathBuf::from(String::from_utf8_lossy(&mount_bytes).into_owned())
+            }
+        };
+        let mp = mp.as_path();
 
         // Skip non-real devices.
         if !device.starts_with("/dev/") || device.contains("/loop") || device == "systemd-1" {
             skipped += 1;
             continue;
         }
-        let mp = Path::new(mount_point);
         // Skip non-removable system paths; whitelist /run/media (udisks2).
         if mp == Path::new("/")
             || mp.starts_with("/boot")
@@ -688,7 +741,7 @@ fn mount_candidates(mounts_content: &str, sys_root: &Path, user: &str) -> (Vec<P
         // Card-like check: removable flag / USB-MMC bus.
         // Mounts under /run/media/$USER are also checked — the bus heuristic
         // correctly excludes internal disks (nvme, SATA) even if mounted there.
-        if !is_card_like_device(device, sys_root) {
+        if !is_card_like_device(&device, sys_root) {
             skipped += 1;
             continue;
         }
@@ -3419,5 +3472,30 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
             tmp.display()
         );
         assert!(!dst.exists(), "destination must not exist on failure");
+    }
+
+    #[test]
+    fn decode_mount_field_table() {
+        assert_eq!(decode_mount_field(r"HP\040Port\040Rep"), b"HP Port Rep");
+        assert_eq!(decode_mount_field(r"a\011b\012c\134d"), b"a\tb\nc\\d");
+        // Unknown / incomplete escapes stay literal.
+        assert_eq!(decode_mount_field(r"foo\040"), b"foo ");
+        assert_eq!(decode_mount_field(r"foo\04"), b"foo\\04");
+        assert_eq!(decode_mount_field(r"foo\999bar"), b"foo\\999bar");
+        assert_eq!(decode_mount_field(r"trailing\"), b"trailing\\");
+        assert_eq!(decode_mount_field("plain"), b"plain");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn mount_candidates_unescapes_octal_sequences() {
+        let sys = make_mock_sys(&[], &["sdc"], &[], &["sdc1"]);
+        let mounts = "/dev/sdc1 /run/media/viktoria/HP\\040Port\\040Rep vfat ro,nosuid,nodev 0 0\n";
+        let (cands, _skipped) = mount_candidates(mounts, sys.path(), "viktoria");
+        assert_eq!(cands, vec![PathBuf::from("/run/media/viktoria/HP Port Rep")]);
+        assert_eq!(
+            volume_label_for(&cands[0]),
+            "HP Port Rep"
+        );
     }
 }
