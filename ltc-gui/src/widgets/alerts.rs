@@ -54,39 +54,53 @@ pub fn bar_visible(
     !engine_alerts.is_empty() || (engine_stopped && !engine_stopped_dismissed)
 }
 
-/// Identity of everything the preview depends on; the report is rebuilt
-/// only when this key changes (not every frame). The note and the alerts
-/// are hashed by *content*, not measured by length or count: a
-/// same-length note edit, and a fault repeating into an existing alert
-/// (occurrences grow, summary/detail are replaced, no alert is added)
-/// must still refresh the preview.
-pub fn preview_key(
-    note: &str,
-    log_len: usize,
-    alerts: &[FaultAlert],
-    subject: ReportSubject,
-    engine_stopped: bool,
-) -> u64 {
+/// Identity of everything the preview renders; the report is rebuilt
+/// only when this key changes (not every frame). Every input is hashed
+/// by *content*, not measured by length or count: a same-length note
+/// edit, a fault repeating into an existing alert (occurrences grow,
+/// summary/detail are replaced, no alert is added), a job line that
+/// advances, a changed crash text and a same-length log rotation must
+/// all refresh the preview.
+pub fn preview_key(dialog: &ReportDialog, snapshot: &AppStateSnapshot, src: &ReportSource) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    subject.hash(&mut hasher);
-    note.hash(&mut hasher);
-    log_len.hash(&mut hasher);
-    engine_stopped.hash(&mut hasher);
-    for alert in alerts {
+    dialog.subject.hash(&mut hasher);
+    dialog.note.hash(&mut hasher);
+    log_key(&src.log_entries).hash(&mut hasher);
+    src.engine_stopped.hash(&mut hasher);
+    src.latest_crash.hash(&mut hasher);
+    for alert in &snapshot.alerts {
         alert.id.hash(&mut hasher);
         alert.occurrences.hash(&mut hasher);
         alert.summary.hash(&mut hasher);
         alert.detail.hash(&mut hasher);
     }
+    // == Jobs == renders kind, phase, error and the log tail per job;
+    // hash them in the report's Debug-name order (hash-map iteration
+    // order varies). The whole job log is hashed — a superset of the
+    // rendered tail, so no content change can be missed.
+    let mut kinds: Vec<_> = snapshot.jobs.keys().collect();
+    kinds.sort_by_key(|kind| format!("{kind:?}"));
+    for kind in kinds {
+        let status = &snapshot.jobs[kind];
+        kind.hash(&mut hasher);
+        format!("{:?}", status.phase()).hash(&mut hasher);
+        status.error.hash(&mut hasher);
+        status.log().hash(&mut hasher);
+    }
     hasher.finish()
 }
 
-/// The log's share of the preview key. Entry *content* length rather than
-/// entry count: the buffer is capped at 1000 entries, so once it is full
-/// the count no longer moves while the text keeps changing.
-fn log_key(entries: &[String]) -> usize {
-    entries.iter().map(String::len).sum()
+/// The log's share of the preview key — hashed by *content*, not length
+/// or count: the buffer is capped at 1000 entries (a count stops moving
+/// once full) and rotation can replace entries with same-length ones.
+fn log_key(entries: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for entry in entries {
+        entry.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The one place that assembles `ReportInput` for ltc-gui.
@@ -136,13 +150,7 @@ pub fn close_dialog(dialog: &mut Option<ReportDialog>) {
 
 /// Rebuild `dialog.preview` only when its inputs changed.
 fn refresh_preview(dialog: &mut ReportDialog, snapshot: &AppStateSnapshot, src: &ReportSource) {
-    let key = preview_key(
-        &dialog.note,
-        log_key(&src.log_entries),
-        &snapshot.alerts,
-        dialog.subject,
-        src.engine_stopped,
-    );
+    let key = preview_key(dialog, snapshot, src);
     if dialog.preview_key != Some(key) {
         dialog.preview = report_text(
             snapshot,
@@ -506,9 +514,9 @@ fn latest_crash_text() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gui_engine::job::JobKind;
+    use gui_engine::job::{JobKind, JobStatus};
     use gui_engine::state::AppStateSnapshot;
-    use gui_engine::{FaultAlert, FaultKind, ReportSubject};
+    use gui_engine::{FaultAlert, FaultKind, JobPhase, ReportSubject};
     use std::time::{Duration, SystemTime};
 
     fn alert(id: u64) -> FaultAlert {
@@ -610,51 +618,137 @@ mod tests {
         assert!(text.contains("<HOME>/x.rs:1:1"));
     }
 
+    fn with_alerts(alerts: Vec<FaultAlert>) -> AppStateSnapshot {
+        let mut snapshot = AppStateSnapshot::initial();
+        snapshot.alerts = alerts;
+        snapshot
+    }
+
+    fn with_conversion_job(log: &str, phase: JobPhase) -> AppStateSnapshot {
+        let mut snapshot = AppStateSnapshot::initial();
+        let mut status = JobStatus::running("");
+        status.progress.log = log.into();
+        status.progress.phase = phase;
+        snapshot.jobs.insert(JobKind::Conversion, status);
+        snapshot
+    }
+
     #[test]
-    fn preview_key_tracks_note_log_alerts_and_engine_state() {
-        let none: [FaultAlert; 0] = [];
-        let base = preview_key("", 0, &none, ReportSubject::BugReport, false);
+    fn preview_key_tracks_every_input_the_preview_renders() {
+        let snapshot = AppStateSnapshot::initial();
+        let src = source(&["a"]);
+        let base = preview_key(&dialog(ReportSubject::BugReport, ""), &snapshot, &src);
         // Same inputs hash to the same key.
         assert_eq!(
-            preview_key("", 0, &none, ReportSubject::BugReport, false),
+            preview_key(&dialog(ReportSubject::BugReport, ""), &snapshot, &src),
             base
         );
         // Note content, not only length: same-length edits move the key.
         assert_ne!(
-            preview_key("aaaa", 0, &none, ReportSubject::BugReport, false),
+            preview_key(&dialog(ReportSubject::BugReport, "aaaa"), &snapshot, &src),
             base
         );
         assert_ne!(
-            preview_key("aaaa", 0, &none, ReportSubject::BugReport, false),
-            preview_key("bbbb", 0, &none, ReportSubject::BugReport, false)
+            preview_key(&dialog(ReportSubject::BugReport, "aaaa"), &snapshot, &src),
+            preview_key(&dialog(ReportSubject::BugReport, "bbbb"), &snapshot, &src)
         );
-        // Log length, alert content and the engine state move the key.
+        // Log content: a longer buffer moves the key (the saturated-buffer
+        // test below covers the same-length rotation case).
         assert_ne!(
-            preview_key("", 9, &none, ReportSubject::BugReport, false),
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &snapshot,
+                &source(&["a", "b"])
+            ),
             base
         );
+        // Alert content: a first alert, then its aggregation (occurrences,
+        // then detail) — no alert is added.
         let mut repeated = alert(1);
         assert_ne!(
-            preview_key("", 0, &[repeated.clone()], ReportSubject::BugReport, false),
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &with_alerts(vec![alert(1)]),
+                &src
+            ),
             base
         );
         repeated.occurrences = 2;
         assert_ne!(
-            preview_key("", 0, &[repeated.clone()], ReportSubject::BugReport, false),
-            preview_key("", 0, &[alert(1)], ReportSubject::BugReport, false)
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &with_alerts(vec![repeated.clone()]),
+                &src
+            ),
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &with_alerts(vec![alert(1)]),
+                &src
+            )
         );
         repeated.detail = "changed".into();
         assert_ne!(
-            preview_key("", 0, &[repeated], ReportSubject::BugReport, false),
-            preview_key("", 0, &[alert(1)], ReportSubject::BugReport, false)
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &with_alerts(vec![repeated]),
+                &src
+            ),
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &with_alerts(vec![alert(1)]),
+                &src
+            )
         );
+        // The engine state and the subject move the key.
+        let mut stopped = source(&["a"]);
+        stopped.engine_stopped = true;
         assert_ne!(
-            preview_key("", 0, &none, ReportSubject::BugReport, true),
+            preview_key(&dialog(ReportSubject::BugReport, ""), &snapshot, &stopped),
             base
         );
         assert_ne!(
-            preview_key("", 0, &none, ReportSubject::Diagnostics, false),
+            preview_key(&dialog(ReportSubject::Diagnostics, ""), &snapshot, &src),
             base
+        );
+        // The crash text and the job lines move the key.
+        let mut crashed = source(&["a"]);
+        crashed.engine_stopped = true;
+        crashed.latest_crash = Some("crash marker".into());
+        assert_ne!(
+            preview_key(&dialog(ReportSubject::BugReport, ""), &snapshot, &crashed),
+            base
+        );
+        assert_ne!(
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &with_conversion_job("trim pass", JobPhase::Running),
+                &src
+            ),
+            base
+        );
+        assert_ne!(
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &with_conversion_job("trim pass", JobPhase::Succeeded),
+                &src
+            ),
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &with_conversion_job("trim pass", JobPhase::Running),
+                &src
+            )
+        );
+        assert_ne!(
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &with_conversion_job("trim pass A", JobPhase::Running),
+                &src
+            ),
+            preview_key(
+                &dialog(ReportSubject::BugReport, ""),
+                &with_conversion_job("trim pass B", JobPhase::Running),
+                &src
+            )
         );
     }
 
@@ -777,6 +871,56 @@ mod tests {
             .collect();
         assert_eq!(log_key(&full), log_key(&full.clone()));
         assert_ne!(log_key(&full), log_key(&rotated));
+        // Rotation with a same-length replacement must move the key too:
+        // the == Log == section shows content, not byte counts.
+        let rotated_same_length: Vec<String> = full[1..]
+            .iter()
+            .cloned()
+            .chain(std::iter::once("entr6".to_string()))
+            .collect();
+        assert_ne!(log_key(&full), log_key(&rotated_same_length));
+    }
+
+    /// The == Jobs == section renders kind, phase, error and log tail per
+    /// published job; a job that advances while the dialog is open (the
+    /// "Copy diagnostics… while converting" scenario) must refresh it.
+    #[test]
+    fn refresh_preview_rebuilds_when_a_job_line_changes() {
+        let mut snapshot = AppStateSnapshot::initial();
+        let mut running = JobStatus::running("");
+        running.progress.log = "trim pass 1".into();
+        snapshot.jobs.insert(JobKind::Conversion, running);
+        let src = source(&["a"]);
+        let mut dialog = dialog(ReportSubject::Diagnostics, "");
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("trim pass 1"));
+
+        if let Some(status) = snapshot.jobs.get_mut(&JobKind::Conversion) {
+            status.progress.log.push_str("\ntrim pass 2");
+            status.progress.phase = JobPhase::Succeeded;
+        }
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("trim pass 2"));
+        assert!(dialog.preview.contains("Succeeded"));
+    }
+
+    /// The engine-stopped bug report embeds the newest crash file's text;
+    /// a changed crash text must reach the preview even though note, log
+    /// and alerts all stay the same.
+    #[test]
+    fn refresh_preview_rebuilds_when_the_crash_text_changes() {
+        let snapshot = AppStateSnapshot::initial();
+        let mut src = source(&["a"]);
+        src.engine_stopped = true;
+        src.latest_crash = Some("crash marker A".into());
+        let mut dialog = dialog(ReportSubject::BugReport, "");
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("crash marker A"));
+
+        src.latest_crash = Some("crash marker B".into());
+        refresh_preview(&mut dialog, &snapshot, &src);
+        assert!(dialog.preview.contains("crash marker B"));
+        assert!(!dialog.preview.contains("crash marker A"));
     }
 
     #[test]
