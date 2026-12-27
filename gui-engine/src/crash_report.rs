@@ -225,14 +225,16 @@ pub fn render_crash_report(info: &CrashInfo) -> String {
     text
 }
 
-/// One report line: `\n` for newlines and `\\` for backslashes, so a
-/// multi-line panic message cannot forge header lines.
+/// One report line: `\n` for newlines, `\r` for carriage returns and
+/// `\\` for backslashes, so a multi-line panic message cannot forge
+/// header lines and no character is lost to line trimming.
 fn escape_message(message: &str) -> String {
     let mut escaped = String::with_capacity(message.len());
     for ch in message.chars() {
         match ch {
             '\\' => escaped.push_str("\\\\"),
             '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
             _ => escaped.push(ch),
         }
     }
@@ -246,6 +248,7 @@ fn unescape_message(escaped: &str) -> String {
         match ch {
             '\\' => match chars.next() {
                 Some('n') => message.push('\n'),
+                Some('r') => message.push('\r'),
                 Some('\\') => message.push('\\'),
                 // Not an escape: keep the backslash and what follows it.
                 Some(next) => {
@@ -503,6 +506,22 @@ mod tests {
             .find(|l| l.starts_with("message: "))
             .expect("message key");
         assert_eq!(message_line, "message: line one\\nline two \\\\ tail");
+    }
+
+    #[test]
+    fn crash_report_escapes_carriage_returns_in_the_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_sample(dir.path(), "line one\r\nline two\r");
+        assert_eq!(
+            load_crash_report(&path).expect("load"),
+            with_message("line one\r\nline two\r")
+        );
+        let text = std::fs::read_to_string(&path).expect("read");
+        let message_line = text
+            .lines()
+            .find(|l| l.starts_with("message: "))
+            .expect("message key");
+        assert_eq!(message_line, "message: line one\\r\\nline two\\r");
     }
 
     #[test]
