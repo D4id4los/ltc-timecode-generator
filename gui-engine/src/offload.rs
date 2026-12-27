@@ -1723,6 +1723,42 @@ pub fn run_offload_copy_job(
 pub type CopyFileFn<'a> =
     &'a mut dyn FnMut(&Path, &Path, &AtomicBool, &mut dyn FnMut(u64)) -> Result<(), CopyError>;
 
+/// Bounded retry policy for transient per-file copy failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_attempts: u8,
+    pub delays: Vec<Duration>,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            delays: vec![
+                Duration::from_millis(250),
+                Duration::from_secs(1),
+                Duration::from_secs(3),
+            ],
+        }
+    }
+}
+
+/// Options controlling offload copy execution (retry + verification).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyJobOptions {
+    pub retry: RetryPolicy,
+    pub verify: VerifyMode,
+}
+
+impl Default for CopyJobOptions {
+    fn default() -> Self {
+        Self {
+            retry: RetryPolicy::default(),
+            verify: VerifyMode::SizeOnly,
+        }
+    }
+}
+
 /// Testable variant of [`run_offload_copy_job`]: the copy backend is
 /// injectable via `copy_file_fn`. Job mechanics — cancel checks, progress
 /// units, `JobFinal::OffloadCopy` construction — stay engine/offload-owned.
@@ -1732,6 +1768,29 @@ pub fn run_offload_copy_job_with(
     device_names: Vec<String>,
     dest_parent: std::path::PathBuf,
     copy_file_fn: CopyFileFn<'_>,
+) -> Result<JobFinal, JobError> {
+    let options = CopyJobOptions::default();
+    run_offload_copy_job_with_options(
+        ctx,
+        device_plans,
+        device_names,
+        dest_parent,
+        copy_file_fn,
+        &options,
+        &mut std::thread::sleep,
+    )
+}
+
+/// Full-options variant of [`run_offload_copy_job_with`] with injectable
+/// retry policy, verify mode, and sleeper (so unit tests never sleep).
+pub fn run_offload_copy_job_with_options(
+    ctx: &JobContext,
+    device_plans: Vec<Vec<CopyPlanItem>>,
+    device_names: Vec<String>,
+    dest_parent: std::path::PathBuf,
+    copy_file_fn: CopyFileFn<'_>,
+    options: &CopyJobOptions,
+    sleep_fn: &mut dyn FnMut(Duration),
 ) -> Result<JobFinal, JobError> {
     ctx.cancel.check()?;
 
@@ -1794,7 +1853,8 @@ pub fn run_offload_copy_job_with(
         let mut dev_ok = true;
         let dev_total = plans.len();
         let cancel_flag = ctx.cancel.inner().clone();
-        let verify_mode = VerifyMode::SizeOnly;
+        let verify_mode = &options.verify;
+        let max_attempts = options.retry.max_attempts.max(1);
 
         for (item_idx, item) in plans.iter().enumerate() {
             if ctx.cancel.is_cancelled() {
@@ -1809,41 +1869,68 @@ pub fn run_offload_copy_job_with(
                 item.dst.display()
             ));
 
-            let mut bytes_copied: u64 = 0;
             let done_before_item = cumulative_bytes + dev_done_bytes;
-            let unit_for_chunks = dev_unit.clone();
             let dev_done_before_item = dev_done_bytes;
-            let result = copy_file_fn(&item.src, &item.dst, &cancel_flag, &mut |total| {
-                bytes_copied = total;
-                // Progress contract: forward the chunk callback while
-                // the file is still copying, so the device fraction and
-                // the speed readout advance with the bytes actually
-                // moved — not once per completed file.
-                unit_for_chunks.set_bytes(
-                    cap_in_flight(dev_done_before_item + total, dev_bytes_total),
-                    dev_bytes_total,
-                );
-                let speed = speed_meter.update(
-                    (done_before_item + total) as usize,
-                    std::time::Instant::now(),
-                );
-                ctx.progress.set_speed(speed);
-            });
-            match result {
-                Ok(()) => {
-                    cumulative_bytes += bytes_copied;
-                    dev_done_bytes += bytes_copied;
-                    // Pin the device fraction after each file (covers
-                    // zero-byte files, whose copy never reports). Still
-                    // capped below full while in flight: bytes being
-                    // reported is not bytes being durable — the file is
-                    // only synced and renamed after verify passes, and
-                    // `finish()` below is what publishes the exact 1.0.
-                    dev_unit.set_bytes(
-                        cap_in_flight(dev_done_bytes, dev_bytes_total),
+            let mut max_bytes_reported: u64 = 0;
+            let mut final_result: Result<(), CopyError> = Ok(());
+
+            for attempt in 1..=max_attempts {
+                let mut bytes_copied: u64 = 0;
+                let unit_for_chunks = dev_unit.clone();
+                let result = copy_file_fn(&item.src, &item.dst, &cancel_flag, &mut |total| {
+                    let clamped = total.max(max_bytes_reported);
+                    max_bytes_reported = clamped;
+                    bytes_copied = clamped;
+                    // Progress contract: forward the chunk callback while
+                    // the file is still copying, so the device fraction and
+                    // the speed readout advance with the bytes actually
+                    // moved — not once per completed file.
+                    unit_for_chunks.set_bytes(
+                        cap_in_flight(dev_done_before_item + clamped, dev_bytes_total),
                         dev_bytes_total,
                     );
-                    if let Err(reason) = verify_copy(&item.src, &item.dst, &verify_mode) {
+                    let speed = speed_meter.update(
+                        (done_before_item + clamped) as usize,
+                        std::time::Instant::now(),
+                    );
+                    ctx.progress.set_speed(speed);
+                });
+                match result {
+                    Ok(()) => {
+                        cumulative_bytes += bytes_copied;
+                        dev_done_bytes += bytes_copied;
+                        dev_unit.set_bytes(
+                            cap_in_flight(dev_done_bytes, dev_bytes_total),
+                            dev_bytes_total,
+                        );
+                        final_result = Ok(());
+                        break;
+                    }
+                    Err(CopyError::Cancelled) => {
+                        final_result = Err(CopyError::Cancelled);
+                        break;
+                    }
+                    Err(err) if err.retryable() && attempt < max_attempts => {
+                        let delay_idx = (attempt - 1) as usize;
+                        if let Some(&delay) = options
+                            .retry
+                            .delays
+                            .get(delay_idx)
+                            .or_else(|| options.retry.delays.last())
+                        {
+                            sleep_fn(delay);
+                        }
+                    }
+                    Err(err) => {
+                        final_result = Err(err);
+                        break;
+                    }
+                }
+            }
+
+            match final_result {
+                Ok(()) => {
+                    if let Err(reason) = verify_copy(&item.src, &item.dst, verify_mode) {
                         warn!(
                             "Offload device '{}' [{}/{}] verify failed for '{}': {}",
                             name,
@@ -4039,5 +4126,177 @@ gvfsd-fuse /run/user/1000/gvfs fuse rw 0 0
         assert_eq!(fs::read(out.join("good.wav")).unwrap(), b"good bytes");
         let units = ctx.progress.snapshot().units;
         assert_eq!(units[0].state, UnitState::Failed);
+    }
+
+    #[test]
+    fn copy_retries_transient_failure_then_completes() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("a.wav");
+        let dst = dir.path().join("out/a.wav");
+        fs::write(&src, b"hello").unwrap();
+
+        let mut calls = 0u8;
+        let mut copy_fn = |s: &Path, d: &Path, c: &AtomicBool, p: &mut dyn FnMut(u64)| {
+            calls += 1;
+            p(3);
+            if calls == 1 {
+                return Err(CopyError::Transient("busy".to_string()));
+            }
+            copy_file(s, d, c, p)
+        };
+        let mut sleeps = Vec::new();
+        let mut sleep_fn = |d: Duration| sleeps.push(d);
+        let opts = CopyJobOptions::default();
+        let (ctx, _rx) = test_job_context();
+        let res = run_offload_copy_job_with_options(
+            &ctx,
+            vec![vec![CopyPlanItem {
+                src,
+                dst: dst.clone(),
+                size: 5,
+            }]],
+            vec!["CAM".to_string()],
+            dir.path().join("out"),
+            &mut copy_fn,
+            &opts,
+            &mut sleep_fn,
+        );
+        assert!(matches!(
+            res,
+            Ok(JobFinal::OffloadCopy {
+                completed_devices,
+                failures,
+            }) if completed_devices == vec!["CAM".to_string()] && failures.is_empty()
+        ));
+        assert_eq!(calls, 2);
+        assert_eq!(sleeps.len(), 1);
+        assert_eq!(ctx.progress.snapshot().units[0].state, UnitState::Done);
+    }
+
+    #[test]
+    fn copy_does_not_retry_missing_source() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("missing.wav");
+        let dst = dir.path().join("out/missing.wav");
+        let mut calls = 0u8;
+        let mut copy_fn = |_: &Path, _: &Path, _: &AtomicBool, _: &mut dyn FnMut(u64)| {
+            calls += 1;
+            Err(CopyError::SourceMissing("gone".to_string()))
+        };
+        let mut sleeps = Vec::new();
+        let mut sleep_fn = |d: Duration| sleeps.push(d);
+        let opts = CopyJobOptions::default();
+        let (ctx, _rx) = test_job_context();
+        let res = run_offload_copy_job_with_options(
+            &ctx,
+            vec![vec![CopyPlanItem { src, dst, size: 5 }]],
+            vec!["CAM".to_string()],
+            dir.path().join("out"),
+            &mut copy_fn,
+            &opts,
+            &mut sleep_fn,
+        );
+        assert!(res.is_ok());
+        assert_eq!(calls, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn copy_gives_up_after_max_attempts() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("a.wav");
+        let dst = dir.path().join("out/a.wav");
+        let mut calls = 0u8;
+        let mut copy_fn = |_: &Path, _: &Path, _: &AtomicBool, _: &mut dyn FnMut(u64)| {
+            calls += 1;
+            Err(CopyError::Transient("still busy".to_string()))
+        };
+        let mut sleeps = Vec::new();
+        let mut sleep_fn = |d: Duration| sleeps.push(d);
+        let opts = CopyJobOptions {
+            retry: RetryPolicy {
+                max_attempts: 3,
+                delays: vec![Duration::from_millis(10), Duration::from_millis(20)],
+            },
+            verify: VerifyMode::SizeOnly,
+        };
+        let (ctx, _rx) = test_job_context();
+        let res = run_offload_copy_job_with_options(
+            &ctx,
+            vec![vec![CopyPlanItem { src, dst, size: 5 }]],
+            vec!["CAM".to_string()],
+            dir.path().join("out"),
+            &mut copy_fn,
+            &opts,
+            &mut sleep_fn,
+        );
+        assert!(matches!(
+            res,
+            Ok(JobFinal::OffloadCopy { failures, .. }) if failures.len() == 1
+        ));
+        assert_eq!(calls, 3);
+        assert_eq!(sleeps.len(), 2);
+        assert_eq!(ctx.progress.snapshot().units[0].state, UnitState::Failed);
+    }
+
+    #[test]
+    fn card_gone_stops_device_but_continues_others() {
+        let dir = TempDir::new().unwrap();
+        let src_a1 = dir.path().join("a1.wav");
+        let src_a2 = dir.path().join("a2.wav");
+        let src_b1 = dir.path().join("b1.wav");
+        fs::write(&src_a1, b"1234").unwrap();
+        fs::write(&src_a2, b"5678").unwrap();
+        fs::write(&src_b1, b"abcd").unwrap();
+
+        let out = dir.path().join("out");
+        let mut a_calls = 0u8;
+        let mut copy_fn = |s: &Path, d: &Path, c: &AtomicBool, p: &mut dyn FnMut(u64)| {
+            if s.file_name().and_then(|n| n.to_str()) == Some("a1.wav") {
+                a_calls += 1;
+                return Err(CopyError::CardGone("unmounted".to_string()));
+            }
+            copy_file(s, d, c, p)
+        };
+        let mut sleep_fn = |_: Duration| {};
+        let opts = CopyJobOptions::default();
+        let (ctx, _rx) = test_job_context();
+        let res = run_offload_copy_job_with_options(
+            &ctx,
+            vec![
+                vec![
+                    CopyPlanItem {
+                        src: src_a1,
+                        dst: out.join("A/a1.wav"),
+                        size: 4,
+                    },
+                    CopyPlanItem {
+                        src: src_a2,
+                        dst: out.join("A/a2.wav"),
+                        size: 4,
+                    },
+                ],
+                vec![CopyPlanItem {
+                    src: src_b1,
+                    dst: out.join("B/b1.wav"),
+                    size: 4,
+                }],
+            ],
+            vec!["A".to_string(), "B".to_string()],
+            out.clone(),
+            &mut copy_fn,
+            &opts,
+            &mut sleep_fn,
+        );
+        assert!(matches!(
+            res,
+            Ok(JobFinal::OffloadCopy {
+                completed_devices,
+                failures,
+            }) if completed_devices == vec!["B".to_string()] && failures.len() == 1
+        ));
+        assert_eq!(a_calls, 1, "a2.wav must not be attempted after CardGone");
+        assert_eq!(ctx.progress.snapshot().units[0].state, UnitState::Failed);
+        assert_eq!(ctx.progress.snapshot().units[1].state, UnitState::Done);
     }
 }

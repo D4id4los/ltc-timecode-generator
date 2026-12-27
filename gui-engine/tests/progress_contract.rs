@@ -244,6 +244,71 @@ fn offload_copy_reports_byte_granular_monotonic_progress() {
     assert_eq!(tracker.snapshot().units[0].state, UnitState::Done);
 }
 
+#[test]
+fn offload_copy_retry_keeps_progress_monotonic() {
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("clip.wav");
+    std::fs::write(&src, vec![0xABu8; 400]).unwrap();
+    let dst = dir.path().join("dst.bin");
+
+    let (ctx, tracker) = job_context(vec![UnitSpec {
+        weight: 1.0,
+        label: "DEV".into(),
+    }]);
+    let samples: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let tracker_for_fake = tracker.clone();
+    let samples_for_fake = Arc::clone(&samples);
+
+    let mut attempts = 0u8;
+    let mut copy_fn = |src: &std::path::Path,
+                       dst: &std::path::Path,
+                       _cancel: &AtomicBool,
+                       on_progress: &mut dyn FnMut(u64)| {
+        attempts += 1;
+        samples_for_fake
+            .lock()
+            .unwrap()
+            .push(tracker_for_fake.snapshot().fraction);
+        on_progress(100);
+        if attempts == 1 {
+            on_progress(200);
+            return Err(CopyError::Transient("busy".to_string()));
+        }
+        on_progress(250);
+        std::fs::write(dst, vec![0u8; std::fs::metadata(src).unwrap().len() as usize])
+            .map_err(|e| CopyError::Io(format!("fake copy write: {e}")))?;
+        on_progress(400);
+        Ok(())
+    };
+
+    let opts = gui_engine::offload::CopyJobOptions::default();
+    let result = gui_engine::offload::run_offload_copy_job_with_options(
+        &ctx,
+        vec![vec![CopyPlanItem {
+            src,
+            dst: dst.clone(),
+            size: 400,
+        }]],
+        vec!["DEV".to_string()],
+        dir.path().to_path_buf(),
+        &mut copy_fn,
+        &opts,
+        &mut |_| {},
+    )
+    .expect("retry copy must succeed");
+
+    assert_eq!(attempts, 2);
+    assert!(matches!(
+        result,
+        JobFinal::OffloadCopy {
+            ref completed_devices,
+            ..
+        } if completed_devices == &vec!["DEV".to_string()]
+    ));
+    assert_progress_contract(&samples.lock().unwrap(), &tracker, "offload copy retry");
+    assert_eq!(tracker.snapshot().units[0].state, UnitState::Done);
+}
+
 // ── OffloadScan ──────────────────────────────────────────────────────────
 
 /// Card scans are inherently indeterminate: the runner must publish the
