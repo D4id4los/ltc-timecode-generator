@@ -104,6 +104,11 @@ pub use job::{
 };
 
 // Re-export fault-reporting types
+pub use fault::{
+    build_report, collect_app_facts, collect_job_lines, default_redactions,
+    default_redactions_with, redact, AppFacts, BuildProfile, Frontend, JobLine, ReportInput,
+    ReportSubject, ISSUE_TRACKER_URL, JOB_LOG_TAIL_LINES, LOG_TAIL_LINES,
+};
 pub use fault::{AlertList, FaultAlert, FaultClass, FaultKind};
 
 // Re-export offload types
