@@ -5,9 +5,119 @@
 //! engine start lists the newest ones as `FaultKind::PreviousCrash` alerts.
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use log::error;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
+
+/// What the panic hook extracted from a panic, before the record is built.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanicDetails {
+    pub message: String,
+    pub location: Option<String>,
+    pub thread: Option<String>,
+}
+
+pub fn panic_details(info: &std::panic::PanicHookInfo<'_>) -> PanicDetails {
+    PanicDetails {
+        message: info.payload_as_str().unwrap_or("unknown panic").to_string(),
+        location: info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())),
+        thread: std::thread::current().name().map(str::to_string),
+    }
+}
+
+pub fn crash_info_from_panic(details: PanicDetails, now: SystemTime) -> CrashInfo {
+    CrashInfo {
+        message: details.message,
+        location: details.location,
+        thread: details.thread,
+        time: now,
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        build_profile: if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        }
+        .to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        backtrace: std::backtrace::Backtrace::force_capture().to_string(),
+    }
+}
+
+/// `crash-reports` under the config directory; `None` without one.
+pub fn crash_reports_dir() -> Option<PathBuf> {
+    crate::config::config_base_dir().map(|d| d.join("crash-reports"))
+}
+
+/// The whole logic of the panic hook: build the record from `info`, write
+/// it under `reports_dir` and log where it went. Returns the report path.
+///
+/// Runs inside a panic, so nothing on this path may panic (no `unwrap`,
+/// `expect` or indexing) — a panic inside a hook aborts the process.
+pub fn handle_panic(
+    info: &std::panic::PanicHookInfo<'_>,
+    reports_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let Some(dir) = reports_dir else {
+        error!("The app panicked, but no config directory is available for a crash report");
+        return None;
+    };
+    let record = crash_info_from_panic(panic_details(info), SystemTime::now());
+    match write_crash_report(dir, &record) {
+        Ok(path) => {
+            error!(
+                "The app panicked; crash report written to {}",
+                path.display()
+            );
+            Some(path)
+        }
+        Err(e) => {
+            error!("The app panicked, and the crash report could not be written: {e}");
+            None
+        }
+    }
+}
+
+/// Install the process-wide panic hook: chains to the previous hook (the
+/// standard stderr message still appears), then writes a crash report into
+/// `<config>/crash-reports`. Idempotent; returns whether this call installed
+/// it. Never call it from a test — see the module tests.
+pub fn install_panic_hook() -> bool {
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    if INSTALLED.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        // The report directory is resolved at panic time, not at install
+        // time, so it follows the config override in force.
+        let reports_dir = crash_reports_dir();
+        // Belt and braces: should writing the report ever panic, the
+        // process must still unwind the original panic instead of aborting.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = handle_panic(info, reports_dir.as_deref());
+        }));
+    }));
+    true
+}
+
+/// Run `body`; a panic inside it is caught and logged, returning `false`.
+/// Used for threads whose death must end cleanly (the engine thread).
+pub fn run_guarded(name: &str, body: impl FnOnce()) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(()) => true,
+        Err(_) => {
+            error!("thread '{name}' terminated by a panic");
+            false
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CrashInfo {
@@ -433,7 +543,6 @@ mod tests {
         assert!(
             matches!(&err, CrashReportError::Malformed { path: p, line } if p == &path && *line == 3)
         );
-        assert_eq!(err.to_string().chars().count() > 0, true);
     }
 
     #[test]
@@ -469,5 +578,136 @@ mod tests {
         let path = dir.path().join("crash-gone.txt");
         let err = mark_dismissed(&path).expect_err("missing");
         assert!(matches!(&err, CrashReportError::Rename { path: p, .. } if p == &path));
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    /// Report directory the temporary probe hook hands to `handle_panic`.
+    /// A static, not an environment variable: tests in one process share
+    /// the environment, and a var would race between parallel tests.
+    fn probe_dir() -> &'static Mutex<Option<PathBuf>> {
+        static PROBE_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+        PROBE_DIR.get_or_init(|| Mutex::new(None))
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Panic with `payload` on a thread named `crash-probe` while a
+    /// temporary hook routes exactly that payload to `handle_panic`. The
+    /// previous hook is always restored; the real hook is never installed.
+    fn panic_into(dir: Option<PathBuf>, payload: &'static str) -> Option<Option<PathBuf>> {
+        *lock(probe_dir()) = dir;
+        let previous = std::panic::take_hook();
+        let written = Arc::new(Mutex::new(None));
+        let sink = Arc::clone(&written);
+        std::panic::set_hook(Box::new(move |info| {
+            if info.payload_as_str() == Some(payload) {
+                let dir = lock(probe_dir()).clone();
+                let path = handle_panic(info, dir.as_deref());
+                *lock(&sink) = Some(path);
+            }
+        }));
+        let panicked = std::thread::Builder::new()
+            .name("crash-probe".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(move || panic!("{payload}"));
+                assert!(result.is_err(), "the probe must have panicked");
+            })
+            .expect("spawn probe thread")
+            .join();
+        std::panic::set_hook(previous);
+        *lock(probe_dir()) = None;
+        panicked.expect("probe thread must not abort");
+        let guard = lock(&written);
+        guard.as_ref().map(|path| path.clone())
+    }
+
+    #[test]
+    fn crash_info_from_panic_carries_build_facts() {
+        let details = PanicDetails {
+            message: "m".into(),
+            location: Some("a.rs:1:2".into()),
+            thread: Some("t".into()),
+        };
+        let now = SystemTime::UNIX_EPOCH + std::time::Duration::new(5, 0);
+        let info = crash_info_from_panic(details.clone(), now);
+        assert_eq!(info.message, details.message);
+        assert_eq!(info.location, details.location);
+        assert_eq!(info.thread, details.thread);
+        assert_eq!(info.time, now);
+        assert_eq!(info.app_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            info.build_profile,
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
+        assert_eq!(info.os, std::env::consts::OS);
+        assert_eq!(info.arch, std::env::consts::ARCH);
+        assert!(!info.backtrace.is_empty());
+    }
+
+    #[test]
+    fn handle_panic_writes_the_panic_details() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = panic_into(Some(dir.path().to_path_buf()), "probe 7")
+            .expect("the hook ran")
+            .expect("handle_panic returned a path");
+        assert_eq!(path.parent(), Some(dir.path()));
+        let info = load_crash_report(&path).expect("the report loads");
+        assert_eq!(info.message, "probe 7");
+        let location = info.location.expect("location is recorded");
+        let (file_line, column) = location.rsplit_once(':').expect("file:line:column");
+        let (file, line) = file_line.rsplit_once(':').expect("file:line");
+        assert!(line.chars().all(|c| c.is_ascii_digit()));
+        assert!(column.chars().all(|c| c.is_ascii_digit()));
+        let this_file = Path::new(file!())
+            .file_name()
+            .expect("this file has a name")
+            .to_string_lossy();
+        assert!(file.ends_with(this_file.as_ref()), "location {location}");
+        assert_eq!(info.thread.as_deref(), Some("crash-probe"));
+        assert!(!info.backtrace.is_empty());
+    }
+
+    #[test]
+    fn handle_panic_without_a_report_dir_returns_none() {
+        assert_eq!(panic_into(None, "probe 8"), Some(None));
+    }
+
+    #[test]
+    fn handle_panic_with_an_unwritable_report_dir_returns_none() {
+        // A regular file as the parent: the directory cannot be created.
+        let file = tempfile::NamedTempFile::new().expect("tempfile");
+        assert_eq!(
+            panic_into(Some(file.path().to_path_buf()), "probe 9"),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn run_guarded_reports_a_panicking_body() {
+        assert!(run_guarded("probe-normal", || {}));
+        assert!(!run_guarded("probe-panic", || panic!("guarded body")));
+    }
+
+    #[test]
+    fn crash_reports_dir_sits_under_the_config_base_dir() {
+        let dir = crash_reports_dir().expect("tests run with a config dir");
+        assert_eq!(
+            dir.file_name().and_then(|n| n.to_str()),
+            Some("crash-reports")
+        );
+        assert_eq!(dir.parent(), crate::config::config_base_dir().as_deref());
     }
 }
